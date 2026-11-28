@@ -1346,6 +1346,59 @@ PY_PAIRS = {"datetime.datetime", "datetime.date", "datetime.timedelta", "datetim
 ABS_PATH_LITERAL = re.compile(r"^(?:/|~|[A-Za-z]:[\\/]|\\\\)|(?:^|[\\/])\.\.(?:[\\/]|$)")
 
 
+ENV_SECRETISH = re.compile(r"(?i)key|token|secret|pass|cred|auth|cookie|session|private|dsn|conn")
+
+
+def tool_option_risk(name: str, tl: list, gsub: str, raw: list = ()):
+    """7.3: options and sub commands of known build and package tools that run a program, print a credential or dump the
+    environment. Returns the reason, or None. (V73-03; the root cause, an option the guard has not heard of, stays open.)"""
+    if name == "cargo" and any(x.startswith("--config") for x in tl):
+        return "cargo --config can name a runner or wrapper program"
+    if name in ("gcc", "g++", "cc", "c++", "clang", "clang++") and any(x.startswith(("-wrapper", "-fplugin", "-specs", "-b")) and
+                                                                         x not in ("-b",) or x == "-b" for x in tl):
+        return f"{name} -wrapper, -fplugin and -specs run a program"
+    if name == "rake" and any(x in ("-e", "--execute", "-E", "--execute-print", "--execute-continue") for x in tl):
+        return "rake -e runs Ruby code given on the command line"
+    if name == "rails" and gsub in ("runner", "r", "console", "c", "dbconsole", "db"):
+        return f"rails {gsub} runs code or opens a console"
+    if name == "yarn":
+        if gsub == "node":
+            return "yarn node runs a program"
+        if "foreach" in tl and "exec" in tl:
+            return "yarn workspaces foreach exec runs a program in each workspace"
+        if gsub == "config" and any(x in ("--no-redacted", "--json") for x in tl):
+            return "yarn config can print stored tokens"
+    if name == "pnpm" and "exec" in tl and gsub in ("recursive", "rec", "m", "multi", "multi", "-r", "workspace"):
+        return "pnpm recursive exec runs a program in each package"
+    if name == "bun" and gsub == "pm" and "trust" in tl:
+        return "bun pm trust runs the install scripts of dependencies"
+    if name in ("mvn", "mvnw") and any(x.startswith("help:") and x not in ("help:describe", "help:help") for x in tl):
+        return "mvn help goals print the environment and settings"
+    if name in ("gradle", "gradlew") and any(x.startswith("--init-script") for x in tl) or             name in ("gradle", "gradlew") and "-I" in raw:
+        return "gradle init scripts run code"
+    if name == "dotnet" and gsub in ("fsi", "script"):
+        return f"dotnet {gsub} runs code"
+    return None
+
+
+CURL_VALUE_SHORT = set("oHwueAmrbcEDXxYyzCKTdFQtPU")
+EXEC_SAFE_EXT = (".exe",)
+
+
+def curl_short_bad(x: str) -> bool:
+    """A short option cluster or joined value that uploads data or reads a config (-d@.env, -Ffile=@.env, -sK x): read left
+    to right the way getopt does, so the letters before a value option count and the value itself is never a flag."""
+    if not re.fullmatch(r"-[A-Za-z][^\s=]*|-[A-Za-z]=?.*", x) or x.startswith("--") or len(x) < 2:
+        return False
+    for ci in range(1, len(x)):
+        c = x[ci]
+        if c in "dFTK":
+            return True
+        if c in CURL_VALUE_SHORT:
+            return False
+    return False
+
+
 def python_inline_ok(code: str) -> bool:
     """Python inline code is accepted only when its syntax tree is made of a short list of node types and every name is
     known: the builtins above, an import from the harmless modules above, a variable the code assigns (never called), or
@@ -2077,6 +2130,9 @@ class Shell:
                         self.res(R_HOME)
         if role == "write":
             self.written.add(p.lower())
+        elif role == "exec" and getattr(self.env, "dl_noname", False) and not p.lower().endswith(EXEC_SAFE_EXT):
+            self.write_exec[0] = True
+            self.unk("it runs a file that a download in the same command may have saved")
         elif role == "exec" and (p.lower() in self.written or any(fnmatch.fnmatchcase(w, p.lower()) for w in self.written)):
             self.write_exec[0] = True
             self.unk("it runs a file that the same command writes")
@@ -2439,8 +2495,10 @@ class Shell:
 
     # ---- generic argument scanning
     def scan(self, args: list, role: str, vals: dict | None = None, nonpath_first: int = 0, last_role: str | None = None,
-             cwd=None, git: bool = False, nonpath_all: bool = False, cs: bool = False):
-        """cs: option names are case sensitive (POSIX tools whose upper and lower case options differ, like grep)."""
+             cwd=None, git: bool = False, nonpath_all: bool = False, cs: bool = False, vsec: bool = False):
+        """cs: option names are case sensitive (POSIX tools whose upper and lower case options differ, like grep).
+        vsec: a word taken as the value of an option that is not a path option is still judged when it names a secret file
+        (7.3: `cat -n .env` takes -n for a value option in a shared table, so the file name was never looked at)."""
         vals = vals or {}
         pos: list = []
         i, end_opts = 0, False
@@ -2492,6 +2550,10 @@ class Shell:
                     if r:
                         for v in vs:
                             self.path(v, r, cwd, git)
+                    elif vsec:
+                        for v in vs:
+                            if v is not None and is_secret_path(v):
+                                self.path(v, "read", cwd, git)
                 elif not nonpath_all:
                     for c in a.cands:
                         if c is None:
@@ -2545,6 +2607,9 @@ class Shell:
             if name in ("iex", "invoke-expression") and idx > 0:
                 st.stdin_code = True
             return self.unk(f"'{name}' runs or redefines code the guard cannot check")
+        if name in ("set", "export", "readonly") and self.d == "bash" and                 (not args or any((a.t or "") in ("-p", "-x", "-f", "-xp", "-px") for a in args)):
+            st.modelled = False
+            return self.unk(f"{name} with no name or with -p lists every variable, which holds tokens and keys")
         if name == "export" and self.d == "bash":
             for a in args:
                 t = a.t or ""
@@ -2570,8 +2635,14 @@ class Shell:
                     if a.t and path_shaped(a.t):
                         for c in a.cands:
                             self.path(c, "meta")
+            if name == "printenv" and (not args or any(ENV_SECRETISH.search(a.t or "") for a in args)):
+                st.modelled = False
+                return self.unk("printenv prints the environment, which holds tokens and keys")
             if name in ("printenv",) and args:
                 return
+            if name in ("set", "export", "declare", "typeset", "readonly") and                     (not args or any((a.t or "") in ("-p", "-x", "-f", "-xp", "-px") for a in args)):
+                st.modelled = False
+                return self.unk(f"{name} with no name or with -p lists every variable, which holds tokens and keys")
             if name in ("select-object", "select", "where-object", "?", "sort-object") and any(a.t and a.t.startswith("@") for a in args):
                 st.modelled = False
                 return self.unk("PowerShell expressions are not modelled")
@@ -2652,7 +2723,12 @@ class Shell:
                 else:
                     break
             if i >= len(args):
-                return
+                nxt = pipe[idx + 1] if idx + 1 < len(pipe) else None
+                nw = ["".join(x) if all(isinstance(c, str) for c in x) else "?" for x in (nxt.words if nxt else [])]
+                if nxt is not None and len(nw) == 2 and nw[0] in ("grep", "egrep", "fgrep") and re.fullmatch(r"[A-Za-z_]{2,}", nw[1])                         and not ENV_SECRETISH.search(nw[1]):
+                    return                              # `env | grep NODE`: a look for one plainly named, harmless variable
+                st.modelled = False
+                return self.unk("env with no command prints the whole environment, which holds tokens and keys")
         elif name == "command":
             if args and (args[0].t or "") in ("-v", "-V"):
                 return
@@ -2988,29 +3064,29 @@ class Shell:
             if any(x in ("-r", "-revert") for x in tl):
                 st.feed = True
             return self.scan(args, "read", {"-c": None, "-g": None, "-l": None, "-s": None, "-o": None, "-n": None,
-                                            "-cols": None, "-len": None, "-seek": None}, last_role="write")
+                                            "-cols": None, "-len": None, "-seek": None}, last_role="write", vsec=True)
         if name in ("base64", "base32"):
             if any(x in ("-d", "--decode", "-D") or re.fullmatch(r"-[a-z]*d[a-z]*", x) for x in t):
                 st.feed = True
-            return self.scan(args, "read", {"-w": None, "--wrap": None, "-o": "write", "--output": "write", "-i": "read", "--input": "read"})
+            return self.scan(args, "read", {"-w": None, "--wrap": None, "-o": "write", "--output": "write", "-i": "read", "--input": "read"}, vsec=True)
         if name in ("less", "more"):
             return self.scan(args, "read", {"-o": "write", "-O": "write", "--log-file": "write", "--LOG-FILE": "write",
                                             "-p": None, "--pattern": None, "-t": None, "-x": None, "-b": None, "-h": None,
-                                            "-j": None, "-y": None, "-z": None, "-#": None})
+                                            "-j": None, "-y": None, "-z": None, "-#": None}, vsec=True)
         if name in ("head", "tail"):
             return self.scan(args, "read", {"-n": None, "-c": None, "--lines": None, "--bytes": None, "--pid": None,
-                                            "-s": None, "--sleep-interval": None, "--max-unchanged-stats": None})
+                                            "-s": None, "--sleep-interval": None, "--max-unchanged-stats": None}, vsec=True)
         if name in ("cut", "paste", "join", "fold", "column", "nl", "fmt", "pr", "expand", "unexpand"):
             return self.scan(args, "read", {"-d": None, "-f": None, "-c": None, "-b": None, "--delimiter": None, "--fields": None,
                                             "-s": None, "-t": None, "-w": None, "-o": None, "--output-delimiter": None,
-                                            "-1": None, "-2": None, "-j": None, "-e": None, "-i": None, "-v": None})
+                                            "-1": None, "-2": None, "-j": None, "-e": None, "-i": None, "-v": None}, vsec=True)
         if name in ("get-content", "gc", "type", "cat") and self.d == "ps" or name in ("get-content", "gc", "get-filehash"):
             return self.scan(args, "read", {"-path": "read", "-literalpath": "read", "-tail": None, "-totalcount": None,
                                             "-head": None, "-first": None, "-encoding": None, "-delimiter": None, "-readcount": None,
-                                            "-stream": None, "-algorithm": None})
+                                            "-stream": None, "-algorithm": None}, vsec=True)
         if name in READER:
             return self.scan(args, "read", {"-n": None, "-c": None, "-w": None, "-s": None, "-t": None, "-N": None,
-                                            "--label": None, "-L": None, "--line-format": None, "-A": None, "-j": None})
+                                            "--label": None, "-L": None, "--line-format": None, "-A": None, "-j": None}, vsec=True)
         return self.writer(name, args, st)
 
     def sed(self, args: list, st: Stage):
@@ -3177,6 +3253,9 @@ class Shell:
                                                                      "--transform": None, "--owner": None, "--group": None,
                                                                      "--mode": None, "--format": None, "-H": None},
                              nonpath_first=1 if mode_word and not mode_word.startswith("-") else 0)
+        if name == "zip" and any(x == "-tt" or x.startswith(("--unzip-command", "-tt")) for x in tl):
+            st.modelled = False
+            return self.unk("zip -TT and --unzip-command run a program")
         if name == "zip":
             return self.scan(args, "read", {"-x": None, "-i": None, "-P": None, "-b": "write", "-n": None, "-t": None, "-tt": None},
                              nonpath_first=0) if False else self._zip(args)
@@ -3216,7 +3295,7 @@ class Shell:
             bad = ("-d", "--data", "--data-binary", "--data-raw", "--data-urlencode", "--data-ascii", "-F", "--form", "--form-string",
                    "-T", "--upload-file", "-K", "--config", "--json", "-x", "--proxy")
             if any(x in bad or x.startswith(tuple(b + "=" for b in bad if b.startswith("--"))) or
-                   (re.fullmatch(r"-[a-zA-Z]+", x) and set(x[1:]) & set("dFTK")) for x in t):
+                   curl_short_bad(x) for x in t):
                 st.modelled = False
                 return self.unk("curl that uploads data or reads a config file is not modelled")
             if any(re.match(r"-X|--request", x) and x not in ("-X", "--request") and "get" not in x.lower() for x in t) or \
@@ -3224,6 +3303,21 @@ class Shell:
                 st.modelled = False
                 return self.unk("curl requests other than GET are not modelled")
             for k, x in enumerate(t):
+                if re.fullmatch(r"-[A-Za-z]{1,}[^\s]*", x) and not x.startswith("--"):
+                    # 7.3: a cluster of short options (-sSLo x.sh, -ox.sh, -sO): the value of the first option that takes one
+                    # is the rest of the word or the next word. Judge it as the spaced form is judged.
+                    for ci in range(1, len(x)):
+                        c = x[ci]
+                        if c == "O":
+                            self.env.dl_noname = True
+                        if c in CURL_VALUE_SHORT:
+                            val = x[ci + 1:] or (t[k + 1] if k + 1 < len(t) else "")
+                            role = {"o": "write", "c": "write", "D": "write", "E": "read"}.get(c)
+                            if role and val and len(x) > 2:
+                                self.path(val, role)
+                            break
+                if x in ("-O", "--remote-name", "--remote-name-all", "-J", "--remote-header-name"):
+                    self.env.dl_noname = True
                 key, eq, val = x.partition("=")
                 if not eq and key in ("-H", "--header", "--proxy-header", "-w", "--write-out") and k + 1 < len(t):
                     val = t[k + 1]
@@ -3245,6 +3339,17 @@ class Shell:
                                             "--dump-header": "write", "--resolve": None, "--compressed": None, "-z": None,
                                             "--time-cond": None, "--limit-rate": None, "-Y": None, "-y": None})
         if name == "wget":
+            if not any(x in ("-O", "--output-document") or x.startswith("--output-document=") or re.fullmatch(r"-[a-zA-Z]*O", x)
+                       for x in t):
+                self.env.dl_noname = True                # wget keeps the remote file name
+            for k, x in enumerate(t):
+                if re.fullmatch(r"-[a-zA-Z]{2,}", x) and not x.startswith("--"):
+                    for ci in range(1, len(x)):
+                        if x[ci] in "OoaP":
+                            val = x[ci + 1:] or (t[k + 1] if k + 1 < len(t) else "")
+                            if val:
+                                self.path(val, "write")
+                            break
             if any(x.startswith(("--post-file", "--body-file", "--post-data", "--method", "-e", "--execute", "--config", "-i",
                                  "--input-file", "--use-askpass")) for x in t):
                 st.modelled = False
@@ -3281,6 +3386,18 @@ class Shell:
                 (gsub == "clone" and any(x in ("-c", "--config") or x.startswith(("--config=", "-c")) and "=" in x for x in texts)):
             st.modelled = False
             return self.unk("a git option that runs a program (upload-pack, receive-pack, exec, pager, config) is not modelled")
+        if gsub in ("apply", "am", "init"):
+            for k, x in enumerate(texts):
+                xl = x.lower()
+                if xl == "--unsafe-paths":
+                    st.modelled = False
+                    self.unk("git apply --unsafe-paths writes outside the project")
+                for opt in ("--directory", "--separate-git-dir", "--git-dir", "--work-tree"):
+                    if xl == opt and k + 1 < len(args):
+                        for c in args[k + 1].cands:
+                            self.path(c, "write")
+                    elif xl.startswith(opt + "="):
+                        self.path(x.partition("=")[2], "write")
         while i < len(args):
             t = texts[i]
             if t in ("-C",) and i + 1 < len(args):
@@ -3540,6 +3657,10 @@ class Shell:
             return self.unk("global installs change the machine, not the project")
         pos = [x for x in tl if not x.startswith("-")]
         sub = pos[0] if pos else ""
+        why = tool_option_risk(name, tl, sub, t)
+        if why:
+            st.modelled = False
+            return self.unk(why)
         if name == "npm" and sub and sub not in NPM_SUBS:
             st.modelled = False
             return self.unk(f"npm {sub} is not in the guard's list")
@@ -3936,6 +4057,10 @@ class Shell:
                     if part and path_shaped(part):
                         self.path(part, "write")
         gsub = next((x for x in tl if not x.startswith("-")), "")
+        why = tool_option_risk(name, tl, gsub, [(a.t or "") for a in args])
+        if why:
+            st.modelled = False
+            return self.unk(why)
         if name == "go" and (any(re.match(r"^-{1,2}(?:toolexec|exec|vettool|compiler)(?:=|$)", x) for x in tl) or
                              (gsub == "env" and any(x in ("-w", "-u") for x in tl)) or
                              (gsub == "run" and any("@" in x and not x.startswith("-") for x in tl))):
