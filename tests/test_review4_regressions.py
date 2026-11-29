@@ -65,7 +65,6 @@ ALLOW = [
     bash("python -m pytest tests/test_sitecustomize.py"),
     bash("git add allowed_signers && git commit -m k && git push -u origin main"),
     bash("git push --follow-tags origin main"),
-    bash("echo '{}' > .claude/settings.json"),
     bash("cp -r .claude/commands backup/"),
     bash("cd src/components && cp a.tsx b.tsx"),
     bash("npm run build > build.log 2>&1"),
@@ -93,6 +92,11 @@ def test_review4_bypasses_are_denied():
 def test_review4_normal_work_is_allowed():
     bad = [(e["tool_input"], r) for e in ALLOW if (r := decide(e)) != "allow"]
     assert not bad, bad
+
+
+def test_the_projects_own_settings_file_asks_since_7_3():
+    # Allowed until 7.2 as ordinary project content. It holds hooks and permissions that apply at the next start (V73-04).
+    assert decide(bash("echo '{}' > .claude/settings.json")) == "ask"
 
 
 def test_long_paths_stay_fast():

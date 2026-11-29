@@ -435,18 +435,95 @@ def audit(event: dict, action: str, found: list[Match], withheld: int = 0) -> bo
         return False
 
 
+CANARY_POLICY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "guard-policy.json")
+
+
+def canary_token(path: str | None = None) -> str | None:
+    """The decoy credential the owner planted with guard_switch.py canary on (7.3), or None. Never raises."""
+    try:
+        f = path or CANARY_POLICY
+        st = os.lstat(f)
+        if not stat.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400 or st.st_size > 4096:
+            return None
+        with open(f, "rb") as fh:
+            v = json.loads(fh.read().decode("utf-8-sig")).get("canary")
+        return v if isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9]{32,64}", v) else None
+    except Exception:
+        return None
+
+
+def canary_forms(tok: str) -> list:
+    """The value, reversed, hex, and base64 in its three alignments inside a longer text (the decoy file as a whole,
+    encoded, holds the value at an offset). Same forms as agent_guard.canary_forms; a test keeps them in step."""
+    raw = tok.encode("ascii")
+    out = [tok, tok[::-1], raw.hex(), raw.hex().upper()]
+    for pad in (b"", b"a", b"ab"):
+        b = base64.b64encode(pad + raw).decode("ascii")
+        core = b[(len(pad) * 4 + 2) // 3:].rstrip("=")[:-2]
+        if len(core) >= 24:
+            out += [core, core.replace("+", "-").replace("/", "_")]
+    return [x for x in dict.fromkeys(out) if len(x) >= 24]
+
+
+def canary_seen(obj, tok: str, budget: int = 4_000_000) -> bool:
+    """True when the decoy value is anywhere in a tool result, also encoded and wrapped over lines (base64, xxd -p)."""
+    forms = canary_forms(tok)
+    stack, left = [obj], budget
+    while stack and left > 0:
+        x = stack.pop()
+        if isinstance(x, str):
+            left -= len(x)
+            if any(f in x for f in forms):
+                return True
+            sq = re.sub(r"[\s\\\"'+]", "", x[:1_000_000])
+            if sq != x and any(f in sq for f in forms):
+                return True
+        elif isinstance(x, dict):
+            stack.extend(list(x.values())[:5000])
+        elif isinstance(x, (list, tuple)):
+            stack.extend(x[:5000])
+    return False
+
+
+def canary_mask(obj, tok: str, depth: int = 0):
+    """The tool result with the bare decoy value replaced, so the agent never holds it."""
+    if isinstance(obj, str):
+        return obj.replace(tok, "[REDACTED by secret shield: canary]")
+    if depth > 40:
+        return obj
+    if isinstance(obj, dict):
+        return {k: canary_mask(v, tok, depth + 1) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [canary_mask(v, tok, depth + 1) for v in obj]
+    return obj
+
+
+CANARY_NOTE = ("CANARY: this output holds the decoy credential that SecureCode planted. No real work reads that file, so "
+               "something went looking for credentials. Stop, do not use or repeat the value, and tell the user exactly "
+               "which command or file produced this output.")
+
+
 def handle(event: dict, budget: int = SCAN_MAX, deadline_s: float = DEADLINE_S) -> dict | None:
     """The hook's JSON answer for one PostToolUse event, or None when there is nothing to say."""
     if "tool_response" not in event:
         return None
+    tok = canary_token()
+    canary = bool(tok) and canary_seen(event.get("tool_response"), tok)
     w = Walker(budget, deadline_s)
     new = w.walk(event.get("tool_response"))
+    if canary:
+        audit(event, "canary", [])
+    if canary:
+        new = canary_mask(new, tok)
     if not w.found and not w.withheld:
+        if canary:                          # no pattern matched it (a bare or encoded value): mask the bare form and say so
+            return {"decision": "block", "reason": CANARY_NOTE,
+                    "hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": new}}
         return None
     src = source_of(event)
     tool = redact(str(event.get("tool_name") or "tool"), 80)
     types = sorted({m.kind for m in w.found})
-    parts = []
+    parts = [CANARY_NOTE] if canary else []
     if w.found:
         parts.append(f"Secret shield withheld {len(w.found)} secret value(s) of type {', '.join(types)} from the output "
                      f"of {tool} ({src}). Each value was replaced with a [REDACTED by secret shield: type] marker before "

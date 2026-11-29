@@ -43,3 +43,5 @@ suppressions:
   - {rule: INSECURE_RANDOM, file: tests/fixtures/java-spring/src/main/java/demo/CryptoSamples.java, reason: "Positive fixture for java-insecure-random-token.", owner: nexaforge.services@gmail.com, expires: "2027-05-01"}
   - {rule: INSECURE_RANDOM, file: semgrep/java-spring.yml, reason: "Semgrep rule pattern that describes the sink (Math.random).", owner: nexaforge.services@gmail.com, expires: "2027-05-01"}
   - {rule: SQL_CONCAT, file: semgrep/java-spring.yml, reason: "Semgrep rule pattern that describes concatenated SQL.", owner: nexaforge.services@gmail.com, expires: "2027-05-01"}
+  # 7.3: samples of what a malicious skill looks like, built at run time and written to tmp_path by the tests.
+  - {rule: "*", file: tests/test_skill_scan.py, reason: "Inline malicious-skill samples that skill_scan.py must catch; never run.", owner: nexaforge.services@gmail.com, expires: "2027-05-01"}

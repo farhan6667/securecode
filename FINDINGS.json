@@ -1825,9 +1825,162 @@
       "id": "V73-O1",
       "severity": "high",
       "where": "agent_guard.py (design)",
-      "what": "Round 8 found three more holes of the same kind as V72-O8 (an option or sub command the guard has not heard of). They are closed one by one; the class is not. Open: git push, pull, fetch and remote add to any URL send history to a server of the caller's choice; project files that run next session (.claude/settings.json, hooks, .mcp.json, .vscode/tasks.json, CLAUDE.md) can be written without a question; git config can print tokens held in remote URLs. Round 9 was not run.",
+      "what": "The root cause of V72-O8 stays open: the guard knows a tool's risky options one by one, so an option or sub command it has not heard of is allowed. Rounds 8 and 9 each found more of these and they were closed one by one (V73-01 to V73-07 and the R9 entries). Also open by choice: CLAUDE.md and AGENTS.md can be written without a question (agents update them all day; the gate's instruction-file scan is the check); a push to a remote that already exists is not checked for where it points; git config --get can print a token held in a remote URL (the secret shield masks the usual forms in the output). No review round of the command guard has come back clean yet.",
       "check": "",
       "status": "open",
+      "fix": ""
+    },
+    {
+      "id": "V73-04",
+      "severity": "high",
+      "where": "agent_guard.py next_run_file, judge, judge_tool_path",
+      "what": "Project files that run or are obeyed at the next start could be written without a question, from the file tools and the shell: .claude/settings.json and settings.local.json (hooks, permissions), .claude/hooks, .mcp.json, .cursor/mcp.json and hooks.json, .gemini/settings.json, .codex/config.toml, .vscode/tasks.json, .devcontainer/devcontainer.json, .envrc, .husky. 7.0 to 7.2 treated them as ordinary repo content. Fixed: a write asks; reading, diffing and committing stay quiet. CLAUDE.md and AGENTS.md are left out on purpose (see V73-O1).",
+      "check": "tests/test_guard_review73b.py::test_writing_a_next_run_file_with_the_file_tools_asks tests/test_guard_review73b.py::test_writing_a_next_run_file_from_the_shell_asks",
+      "status": "fixed",
+      "fix": ""
+    },
+    {
+      "id": "V73-05",
+      "severity": "high",
+      "where": "agent_guard.py git_remote_address, git, git_config",
+      "what": "git push, fetch, pull and ls-remote accepted any address on the command line (a URL, host:path, a folder), and git remote add, set-url and git config remote.<name>.url changed where the repository goes, all without a question, so the history could be sent to a server of the caller's choice. Fixed: these ask; a push to a remote the repository already has stays quiet. Not checked: where an existing remote points.",
+      "check": "tests/test_guard_review73b.py::test_git_does_not_quietly_talk_to_an_address_named_on_the_command_line",
+      "status": "fixed",
+      "fix": ""
+    },
+    {
+      "id": "V73-06",
+      "severity": "medium",
+      "where": "agent_guard.py git_rule, judge (TREE_REMOVERS), docker",
+      "what": "Found by comparing with other guards (cc-safety-net, nah): commands that throw work away for good ran without a question inside the project, while git reset --hard asked: git clean -f, git checkout and restore of the whole tree, --force on checkout and switch, git stash drop and clear, git reflog expire, git gc --prune, git update-ref -d, git worktree remove --force, git rm -r ., rm -rf . and rm -rf * at the project root, docker system prune -a, docker volume prune and rm, docker compose down -v. Fixed: they are in the destructive class (owner asks, managed refuses). A list, so find -delete and a deleting script are not on it.",
+      "check": "tests/test_guard_work_loss.py::test_work_that_cannot_be_got_back_is_asked_about",
+      "status": "fixed",
+      "fix": ""
+    },
+    {
+      "id": "V73-07",
+      "severity": "medium",
+      "where": "agent_guard.py METADATA_RX",
+      "what": "curl or any other program could read the cloud metadata service (169.254.169.254, metadata.google.internal and the like), which hands out the machine's cloud credentials. Fixed: a shell command that names it, also in decimal, hex or IPv6 form, is refused. A host name that only resolves to it is not seen.",
+      "check": "tests/test_guard_work_loss.py::test_the_cloud_metadata_service_is_refused",
+      "status": "fixed",
+      "fix": ""
+    },
+    {
+      "id": "V73-08",
+      "severity": "low",
+      "where": "install-global.py install_guard_policy",
+      "what": "A policy file with unattended mode in it failed the installer's key check, so a repair or update reset the owner's guard switch, mode and workspace folders. Fixed: unattended and the new canary value are known keys and are kept.",
+      "check": "tests/test_guard_canary_explain.py::test_the_installer_keeps_the_canary_and_unattended_on_a_repair",
+      "status": "fixed",
+      "fix": ""
+    },
+    {
+      "id": "V73-R9-1",
+      "severity": "medium",
+      "where": "agent_guard.py git_remote_address, git",
+      "what": "Round 9: the new address rule was passed by `git -c remote.origin.pushurl=URL push`, `git -c remote.origin.url=URL push`, `git push --rep=URL` (git takes a unique prefix) and `git pull --recurse-submodules URL` (the option was listed as taking a value, so the address was read as its value). Fixed: remote and branch remote keys given with -c ask, --repo is matched by prefix, and only options that really take the next word are skipped.",
+      "check": "tests/test_guard_review73c.py::test_r9_1_git_addresses_behind_a_config_word_or_a_short_option_name",
+      "status": "fixed",
+      "fix": ""
+    },
+    {
+      "id": "V73-R9-2",
+      "severity": "medium",
+      "where": "agent_guard.py next_run_file, git, judge, judge_tool_path",
+      "what": "Round 9: the next-run file rule was passed by `git mv x .mcp.json`, by MCP file tools (write_file, move_file, edit_file), by an NTFS stream name or trailing dot (`settings.json::$DATA`, `settings.json.`), and through a junction that points at .claude. Fixed: git mv, checkout and restore, MCP tools whose name says they write, the real path behind a link, and names with a stream or trailing dot are all judged.",
+      "check": "tests/test_guard_review73c.py::test_r9_2_git_writes_onto_a_next_run_file_ask tests/test_guard_review73c.py::test_r9_2_mcp_file_tools_stream_names_and_trailing_dots",
+      "status": "fixed",
+      "fix": ""
+    },
+    {
+      "id": "V73-R9-3",
+      "severity": "medium",
+      "where": "agent_guard.py judge (TREE_REMOVERS), find",
+      "what": "Round 9: the whole project could still be emptied quietly with `find . -delete`, `rm -rf [!.]*`, `rm -rf ./?*` and `rm -rf **`. Fixed: a last word made of pattern characters only counts as everything in the folder, and find -delete from the project root without a name or age filter asks. Still open and listed: a piped PowerShell Remove-Item, `npx rimraf .`, `truncate -s 0 *`.",
+      "check": "tests/test_guard_review73c.py::test_r9_3_other_ways_to_empty_the_project_ask",
+      "status": "fixed",
+      "fix": ""
+    },
+    {
+      "id": "V73-R9-4",
+      "severity": "medium",
+      "where": "agent_guard.py git_rule, git",
+      "what": "Round 9: other spellings of the whole tree passed the work-loss rule: `git -c clean.requireForce=false clean -dx`, `git checkout -- '**'`, `'*.*'`, `./.`, `':!nothing'`, `':(glob)**'`, `git rm -f '*'`, `git diff | git apply -R`. Fixed: a pathspec with no name of its own or with pathspec magic is the whole tree, clean.requireForce asks, git rm of the whole tree asks without -r, and git apply -R from a pipe asks. Still open: a pathspec that is the project folder by its full path.",
+      "check": "tests/test_guard_review73c.py::test_r9_4_other_spellings_of_the_whole_tree_ask",
+      "status": "fixed",
+      "fix": ""
+    },
+    {
+      "id": "V73-R9-5",
+      "severity": "medium",
+      "where": "agent_guard.py host_is_metadata, metadata_target, _check",
+      "what": "Round 9: the metadata rule matched a few literal spellings only. Dotted hex and octal, two and three part addresses, long IPv6 forms, 169.254.170.23, the bare host name metadata, metadata.goog, a quote inside the address, and the WebFetch and MCP fetch tools all passed. Fixed: the host of every URL in the command (and bare words of network programs) is parsed the way the system parses an address and compared as a number; the fetch tools are checked too.",
+      "check": "tests/test_guard_review73c.py::test_r9_5_the_metadata_address_in_other_spellings_is_refused tests/test_guard_review73c.py::test_r9_5_the_fetch_tools_are_covered_too",
+      "status": "fixed",
+      "fix": ""
+    },
+    {
+      "id": "V73-R9-6",
+      "severity": "medium",
+      "where": "agent_guard.py metadata_target",
+      "what": "Round 9, a false refusal that the first metadata rule introduced: any shell command that mentioned the address was refused, including a grep for it, a commit message and a blocklist line. Fixed before release: only a request to the address is refused (the host of a URL, or a bare word of a network program).",
+      "check": "tests/test_guard_review73c.py::test_r9_6_a_mention_that_is_not_a_request_is_not_refused",
+      "status": "fixed",
+      "fix": ""
+    },
+    {
+      "id": "V73-R9-7",
+      "severity": "medium",
+      "where": "secret_shield.py canary_forms, canary_seen, canary_mask, handle",
+      "what": "Round 9: the shield knew fewer forms of the decoy value than the guard. The decoy file as base64 (plain or wrapped), as a hex dump, or the value reversed gave no alarm, and a bare value in output got a note but stayed readable. Fixed: the shield uses the same forms as the guard (a test keeps the two lists equal), ignores line breaks, and replaces the bare value in the output.",
+      "check": "tests/test_guard_review73c.py::test_r9_7_the_shield_sees_the_decoy_in_every_form_the_guard_knows_and_masks_the_bare_value",
+      "status": "fixed",
+      "fix": ""
+    },
+    {
+      "id": "V73-R9-8",
+      "severity": "low",
+      "where": "agent_guard.py docker, guard_switch.py write_canary, log_report, injection_watch.py",
+      "what": "Round 9, low: `docker compose down -vt 5` and `--volumes=true` passed; the decoy was written through a junction and the log read through one; `git checkout -bfeature` and `git push origin release-1.2:main` asked for no reason; the injection watch gave notes on ordinary command output (11 of 32 sample lines) and a row of hashes used up its base64 tries. All fixed.",
+      "check": "tests/test_guard_review73c.py::test_r9_8_joined_compose_flags tests/test_guard_review73c.py::test_r9_12_the_decoy_is_not_written_through_a_junction_and_the_log_is_not_read_through_one tests/test_injection_watch.py::test_ordinary_command_output_gives_no_note",
+      "status": "fixed",
+      "fix": ""
+    },
+    {
+      "id": "V73-O2",
+      "severity": "low",
+      "where": "agent_guard.py next_run_file, injection_watch.py, guard canary",
+      "what": "Round 9, left open: files that also run later are not on the next-run list (.vscode/settings.json and launch.json, .cursor/rules, .github/workflows, MCP files of other agents, mise.toml, lefthook.yml); the injection watch gave no note for 26 of 33 realistic rephrasings (polite task framing, a TODO addressed to the assistant, other languages) and does not flag zero-width joiners; the canary is not recognised as base32, UTF-16 base64, URL-encoded, lower-cased or split over two variables; a guard-audit.jsonl shipped inside a repository is shown by `log` like a real one; a 7.2 guard reading a policy file that holds a canary treats the policy as invalid and falls back to managed mode (it fails closed; this only matters after a roll back).",
+      "check": "",
+      "status": "open",
+      "fix": ""
+    },
+    {
+      "id": "V73-SK1",
+      "severity": "high",
+      "where": "scripts/skill_scan.py (new in 7.3, found before release)",
+      "what": "First review of the new skill scan: the per-check cap ignored severity, so five medium hits of a check hid a later high one of the same check (five compile calls then eval; five zip ratio entries then a ../ entry) and the scan passed. Fixed: caps are per id, level and file, and a high finding is never dropped.",
+      "check": "tests/test_skill_scan.py",
+      "status": "fixed",
+      "fix": ""
+    },
+    {
+      "id": "V73-SK2",
+      "severity": "high",
+      "where": "scripts/skill_scan.py (new in 7.3, found before release)",
+      "what": "First review: files with an unknown or no extension were never read (.prompt, .j2, Makefile, a Python file without an extension), folders deeper than 40 and files past the file or size cap were skipped, and the result still said PASS with exit 0. Fixed: text is recognised by content, large files are read at the head and the tail, and anything left unscanned is a medium finding, ends in RESULT: INCOMPLETE and exits 1.",
+      "check": "tests/test_skill_scan.py",
+      "status": "fixed",
+      "fix": ""
+    },
+    {
+      "id": "V73-SK3",
+      "severity": "medium",
+      "where": "scripts/skill_scan.py (new in 7.3, found before release)",
+      "what": "First review, medium: a file named nul crashed the scan; the Python AST walk was quadratic (a 481 KB file took 31 s); pipe-to-shell forms such as `| /bin/sh`, `| env bash`, a line continuation, `python3 -c \"$(curl ...)\"` and `powershell -ec` were missed; instruction text hidden with Markdown emphasis, HTML tags or entities and variation selectors was missed; dynamic calls (getattr on builtins, runpy, ctypes, importlib loaders, JS Function) gave no finding; and benign skills (security guidance, an HTTPS API helper, a version string read as an IP) got wrong high findings. All fixed with tests; timings are back under 2 s for 1 MB inputs.",
+      "check": "tests/test_skill_scan.py",
+      "status": "fixed",
       "fix": ""
     }
   ]

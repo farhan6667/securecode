@@ -82,6 +82,15 @@ developer machines, plus CI templates. It runs with the developer's own rights a
 - Reading inside the user's `.claude` folder with a non-reader command (for example `node -v` started there)
   is refused. That is a deliberate false positive.
 - Advisory hooks (injection watch, stop gate, per-edit check) fail open so they never trap a session.
+- 7.3: the canary is a tripwire and nothing more. It is seen only when the decoy value passes through a tool call or
+  a tool result in one of the listed forms (plain, reversed, hex, base64). A program that reads the decoy and sends it
+  away by itself is not seen. The decoy file is planted in the user's home folder only when the owner asks for it.
+- 7.3: `skill_scan.py` reads hostile files. It never imports, runs or unpacks them, does not follow links out of the
+  scanned folder, and caps what it reads. It is a static check: a clean result does not mean a skill is safe.
+- 7.3: the list of files that run at the next start, the list of commands that lose work, and the metadata rule are
+  lists. Entries that are known to be missing are in FINDINGS.json (V73-O1, V73-O2).
+- 7.3: `CLAUDE.md` and `AGENTS.md` in a project can be written without a question. Agents update them all day; the
+  gate's instruction-file scan and code review are the checks for those.
 - The per-user install can be removed by its user; enforcement is the managed install and CI.
 - Per-user installs run the hooks with the user's own Python, which lives in a user-writable folder. The
   guard blocks the agent from writing `.pth`, `sitecustomize.py` and `py.ini`, but any other program running

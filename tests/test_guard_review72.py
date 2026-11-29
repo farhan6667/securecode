@@ -373,7 +373,7 @@ def test_known_tool_options_that_run_a_program_or_touch_a_file_are_not_allowed(e
     assert v(cmd, env) != "allow", cmd
 
 
-@pytest.mark.parametrize("cmd", ["git push -u origin HEAD", "git clean -xdf", "git clone https://example.com/x.git", "git fetch origin", "git rebase -i HEAD~3",
+@pytest.mark.parametrize("cmd", ["git push -u origin HEAD", "git clean -xdn", "git clone https://example.com/x.git", "git fetch origin", "git rebase -i HEAD~3",
                                  "git grep -n TODO", "curl -H 'Accept: json' http://localhost:3000", "curl -w '%{http_code}' http://localhost:3000",
                                  "date", "date +%F", "go build ./...", "go test ./...", "go run ./cmd/app", "go env GOPATH", "java -version", "java -Xmx512m -jar app.jar",
                                  "tar -czf x.tgz src", "tar -xzf x.tgz", "cmake -S . -B build", "cmake -E copy a b", "make test", "make -j4", "mvn test", "mvn -q package",

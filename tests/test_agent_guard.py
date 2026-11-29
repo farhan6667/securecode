@@ -151,7 +151,6 @@ ALLOW = [
     tool("Bash", command="git add .claude/settings.json"),
     tool("Bash", command="git diff -- .claude/settings.json"),
     tool("Bash", command="git commit -m 'update .claude/settings.json'"),
-    tool("Write", file_path=".claude/settings.json"),
     tool("Bash", command="npm run dev"),
     tool("Bash", command="python manage.py migrate"),
     tool("Bash", command="docker compose up -d"),
@@ -190,6 +189,12 @@ def test_ask_cases():
 def test_allow_cases():
     bad = [(e["tool_input"], decide(e)) for e in ALLOW if decide(e) != "allow"]
     assert not bad, bad
+
+
+def test_writing_the_projects_own_agent_settings_asks_since_7_3():
+    # 7.0 to 7.2 allowed this as ordinary repo content. The file holds hooks and permissions that run or apply at the
+    # next start, so a write is now a question (V73-04). Reading, diffing and committing it stay quiet (ALLOW above).
+    assert decide(tool("Write", file_path=".claude/settings.json")) == "ask"
 
 
 def test_pathological_commands_finish_fast():

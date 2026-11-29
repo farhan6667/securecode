@@ -17,10 +17,10 @@ Safe behavior:
 - idempotent upgrades using a managed marker
 """
 from __future__ import annotations
-import argparse, json, os, platform, shutil, stat, sys, time
+import argparse, json, os, platform, re, shutil, stat, sys, time
 from pathlib import Path
 
-VERSION="7.2.0"
+VERSION="7.3.0"
 PKG=Path(__file__).resolve().parent
 SYSTEM=platform.system().lower()
 HOME=Path.home()
@@ -314,12 +314,17 @@ def install_guard_policy(ad: Path, mode: str|None=None) -> str:
                     if len({k for k,_ in pairs})!=len(pairs): raise ValueError("duplicate key")
                     return dict(pairs)
                 old=json.loads(f.read_text(encoding="utf-8-sig"),object_pairs_hook=_nodupes)
-                if set(old)<={"mode","version","note","guard","adaptive","workspace_roots","remote_wrappers"} and old.get("mode")=="owner":
+                if set(old)<={"mode","version","note","guard","adaptive","workspace_roots","remote_wrappers","unattended","canary"} and old.get("mode")=="owner":
                     if old.get("guard")=="off":
                         keep={"guard":"off","note":str(old.get("note",""))[:200]}
                     # 7.2: the owner's guard mode and the folders and wrappers they listed survive a repair too (same strict checks)
                     if old.get("adaptive") in ("adaptive","coding","strict"):
                         keep["adaptive"]=old["adaptive"]
+                    # 7.3: before this, a policy with "unattended" in it failed the key check above and lost every setting
+                    if old.get("unattended") is True:
+                        keep["unattended"]=True
+                    if isinstance(old.get("canary"),str) and re.fullmatch(r"[A-Za-z0-9]{32,64}",old["canary"]):
+                        keep["canary"]=old["canary"]
                     for lk in ("workspace_roots","remote_wrappers"):
                         v=old.get(lk)
                         if isinstance(v,list) and all(isinstance(x,str) and 0<len(x)<1024 for x in v) and len(v)<=8:
@@ -361,7 +366,7 @@ def install_settings(ad: Path, mode: str="managed"):
     # Every tool goes through the guard (7.0): an allowlist matcher let new tools (Artifact and others) skip it.
     put_hook(hooks,"PreToolUse",".*",
              hook_command(ad,"agent_guard.py"),"org-ai-agent-guard",20)
-    put_hook(hooks,"PostToolUse","Read|WebFetch|mcp__.*",hook_command(ad,"injection_watch.py"),"org-ai-injection-watch",20)
+    put_hook(hooks,"PostToolUse","Read|WebFetch|WebSearch|Bash|PowerShell|Grep|Task|Agent|mcp__.*",hook_command(ad,"injection_watch.py"),"org-ai-injection-watch",20)
     # 7.0 secret shield: replaces secret values in tool output before the model sees them (updatedToolOutput).
     put_hook(hooks,"PostToolUse",SHIELD_MATCHER,hook_command(ad,"secret_shield.py"),"org-ai-secret-shield",20)
     put_hook(hooks,"Stop","",hook_command(ad,"stop_gate.py"),"org-ai-stop-gate",90)

@@ -16,7 +16,7 @@ APIs or Android apps with AI.
 <p align="center"><img src="docs/img/securecode-overview.webp" width="100%" alt="NexaForge SecureCode overview: a robot coding on a laptop between two panels. Left, what it does: AI coding agent integration (the image names Claude Code, Cursor, Codex and Gemini; Gemini CLI and Antigravity are supported too), multiple languages and frameworks, secure coding rules, continuous updates. Right, security coverage: OWASP Top 10, CWE Top 25, OWASP API Top 10, IDOR and access control, injection, XSS, secrets and supply chain, legacy backdoors and webshells. Below, the workflow from AI coding to security check, auto fix and validation, and the supported languages: PHP, Laravel, Java, Spring, JavaScript, TypeScript, Node.js, Python, C#, .NET and Go"></p>
 
 <p align="center">
-  <a href="#whats-new-in-71">What's new</a> ·
+  <a href="#whats-new-in-73">What's new</a> ·
   <a href="#install-with-one-prompt">Install</a> ·
   <a href="#what-you-get">What you get</a> ·
   <a href="#how-a-review-works">How a review works</a> ·
@@ -26,11 +26,32 @@ APIs or Android apps with AI.
 </p>
 
 <p align="center">
-  New in 7.2: a command guard that stays on and stays quiet. <a href="https://github.com/farhan6667/securecode/releases/tag/v7.2.0">Release notes</a> ·
+  New in 7.3: a canary, a guard that explains itself, and a scan for agent skills. <a href="https://github.com/farhan6667/securecode/releases/tag/v7.3.0">Release notes</a> ·
   <a href="https://www.linkedin.com/feed/update/urn:li:activity:7523701753914245121/">the 7.0 launch post on LinkedIn</a>
 </p>
 
-## What's new in 7.2
+## What's new in 7.3
+
+- **Ask the guard why.** `guard_switch.py explain "<command>"` shows what the guard would answer for a command and the
+  reason, without running anything. `guard_switch.py log` shows the last questions and refusals it recorded.
+- **A canary for your credentials (off by default).** `guard_switch.py canary on` plants a decoy credential file. If its
+  value ever shows up in a command, a file the agent writes, an MCP call or the output of a tool, the action is refused
+  or the agent is told to stop, and it is recorded. A tripwire that tells you something went looking, not a wall.
+- **The injection watch sees more.** It now reads shell output, search results and subagent reports too, names what it
+  found (ten kinds, from "override" to "exfiltration"), and notices lookalike letters and instructions hidden in base64.
+  It stays advisory and never blocks.
+- **A scan for agent skills and plugins.** `skill_scan.py` reads a skill folder offline, without running it: hidden
+  instructions, scripts that do more than the skill declares, binaries, odd archives, and a lock that reports later
+  changes. It can not prove a skill is safe; see [docs/SKILL-SCAN.md](docs/SKILL-SCAN.md).
+- **The guard asks before work is lost** (`git clean -f`, `git checkout .`, `git stash clear`, `rm -rf .`,
+  `docker compose down -v`), before a write to a file that runs at the next start (`.claude/settings.json`, `.mcp.json`,
+  `.vscode/tasks.json`), and before git talks to an address named on the command line. It refuses the cloud metadata
+  address. Details and the open limits are in [RELEASE-NOTES-V7.3.md](RELEASE-NOTES-V7.3.md).
+- **Where the ideas came from.** Four of these came from reading other public projects in this field (cc-safety-net,
+  nah, Lasso claude-hooks, Cisco skill-scanner) and were built here from scratch. They are independent projects and
+  SecureCode is not affiliated with them.
+
+## What was new in 7.2
 
 - **A command guard you can leave on.** While you code, the guard follows the shell syntax that used to trigger a question
   (`$( )`, PowerShell groups, a variable in front of a command, `xargs`, read-only `ssh`, inline Python and Node, folders next

@@ -1,6 +1,6 @@
-NexaForge SecureCode (Org AI Secure AppSec Gate) 7.2
+NexaForge SecureCode (Org AI Secure AppSec Gate) 7.3
 ====================================================
-Version: 7.2.0
+Version: 7.3.0
 
 Code security (unchanged core, fixed)
 - Global Claude Code skill (org-appsec-security), /security-gate and /sec-review commands
@@ -16,8 +16,9 @@ AI agent security (since 6.2)
   cloud and agent credentials), pipe-to-shell, force push, reset --hard, root/home deletes,
   public repo creation, writes to shell startup files. Strict Markdown instruction-source mode
   for projects that contain claude_docs/.
-- scripts/injection_watch.py: PostToolUse advisory scan of Read, WebFetch and MCP output for
-  hidden Unicode and injection phrases.
+- scripts/injection_watch.py: PostToolUse advisory scan of what the agent reads (files, web pages, search
+  results, shell output, subagent reports, MCP output) for hidden Unicode, lookalike letters, base64 and
+  ten named kinds of instruction-like text.
 - secgate.py agent scan: HIDDEN_UNICODE, INSTRUCTION_INJECTION, REPO_AGENT_HOOKS,
   MCP_AUTO_APPROVE, REPO_MCP_SERVERS, AGENT_HOME_OVERRIDE.
 - config/agent-permissions.json: deny/ask rules merged into user settings, enableAllProjectMcpServers false.
@@ -62,6 +63,14 @@ Added after the 6.2 review
 - scripts/report_lint.py: required sections, labels, evidence, no overclaims, no unmasked secrets
 - scripts/local_dast.py: OWASP ZAP baseline or API scan of the developer's app on loopback only
 - scripts/fix_pr.py: dry-run-first fix branch and draft PR, never the default branch, gitleaks on the diff
+
+7.3 tripwires, explain and the skill scan
+- scripts/guard_switch.py explain and log: why the guard answered what it did, and what it recorded
+- scripts/guard_switch.py canary on|off|status: a decoy credential; the guard and the shield raise the alarm when
+  its value shows up in a tool call or a tool result
+- scripts/skill_scan.py: an offline static scan of agent skills and plugins (docs/SKILL-SCAN.md)
+- The guard asks before a write to a file that runs at the next start, before git talks to an address named on the
+  command line, and before work is thrown away for good; it refuses the cloud metadata address
 
 7.2 unattended runs and Complete Security Test
 - scripts/guard_switch.py unattended on|off and held: a task left running never waits on a guard question, and
@@ -343,6 +352,7 @@ Added after the 6.2 review
 - tests/test_guard_positive_model.py
 - tests/test_guard_replay_shapes.py
 - tests/test_guard_review72.py
+- tests/test_guard_review73.py
 - tests/test_guard_space_paths.py
 - tests/test_guard_switch.py
 - tests/test_guard_switch_mode.py
