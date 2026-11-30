@@ -57,7 +57,7 @@ EVERYDAY_BASH = [
     "git switch -c fix/y", "git restore src/a.py", "git restore --staged .", "git branch", "git branch -a", "git branch -d old",
     "git merge main", "git rebase main", "git stash", "git stash pop", "git stash list", "git tag v1.0.0", "git tag -l",
     "git remote -v", "git blame src/app.py", "git rev-parse HEAD", "git rev-parse --abbrev-ref HEAD", "git ls-files",
-    "git grep -n TODO", "git describe --tags", "git clean -fd", "git reset HEAD~1", "git reset --soft HEAD~1",
+    "git grep -n TODO", "git describe --tags", "git clean -nd", "git reset HEAD~1", "git reset --soft HEAD~1",
     "git cherry-pick abc123", "git revert HEAD --no-edit", "git shortlog -sn", "git worktree list",
     "git submodule update --init --recursive", "git config user.name 'Dev'", "git config --get remote.origin.url",
     "git status && git log --oneline -5", "git add -A && git commit -m 'chore: format' && git push",

@@ -10,6 +10,18 @@
     py -I guard_switch.py unattended on|off
     py -I guard_switch.py held
     py -I guard_switch.py held clear
+    py -I guard_switch.py explain "<command>"      (add --powershell for a PowerShell command, or - to read it from stdin)
+    py -I guard_switch.py log [count] [--blocked]
+    py -I guard_switch.py canary on|off|status
+
+explain: what the guard would answer for a command, in coding and in strict mode, and why. Nothing is run and nothing is
+written to the audit. Use it to see why something was asked or refused, or to attach to a bug report.
+log: the last questions and refusals the guard recorded for this project (.security/guard-audit.jsonl).
+canary on: plants a decoy credential file in your home folder (.cloud-backup/credentials.env) with a random value that
+is used nowhere. If that value ever shows up in a command, in a file the agent writes, in an MCP call or in the output
+of a tool, the guard refuses the action or the shield raises an alarm, and the event is written to the audit: something
+went looking for credentials. It is a tripwire, not a wall: a program that reads the decoy and sends it away by itself,
+without the value passing through a tool call, is not seen.
 
 unattended on: for a task you leave running (overnight, in any permission mode, any AI tool). Every question the guard
 would ask becomes a refusal with the reason, so the session never waits on a prompt nobody answers, and the agent
@@ -148,6 +160,134 @@ def held_report(project: str, limit: int = 40) -> str:
     return "\n".join(out)
 
 
+def _reparse(path) -> bool:
+    """A Windows junction or other reparse point (is_symlink does not see a junction)."""
+    try:
+        return bool(getattr(os.lstat(path), "st_file_attributes", 0) & 0x400)
+    except OSError:
+        return False
+
+
+def canary_file() -> Path:
+    return Path(os.path.expanduser("~")) / G.CANARY_DIR / G.CANARY_FILE
+
+
+def write_canary(on: bool, path: Path | None = None, markers: list[str] | None = None, need_terminal: bool = True,
+                 decoy: Path | None = None) -> str | None:
+    """Plant or remove the decoy credential file. The value comes from the operating system's random source and is kept
+    in the policy file, which the agent cannot read or change. Returns the decoy path, or None when it was removed."""
+    import secrets
+    import string
+    decoy = Path(decoy) if decoy is not None else canary_file()
+    if os.path.lexists(decoy.parent) and (decoy.parent.is_symlink() or not decoy.parent.is_dir() or _reparse(decoy.parent)):
+        raise SwitchRefused(f"{decoy.parent} is a link, a junction or a file, so the decoy is not written there")
+    if os.path.lexists(decoy) and (decoy.is_symlink() or not decoy.is_file()):
+        raise SwitchRefused(f"{decoy} is a link or not a plain file, so it is left alone")
+    old = G.canary_token(path)
+    if on:
+        if os.path.lexists(decoy) and not (old and old in decoy.read_text("ascii", "replace")[:4096]):
+            raise SwitchRefused(f"{decoy} already exists and is not our decoy, so it is left alone")
+        alpha = string.ascii_letters + string.digits
+        tok = "".join(secrets.choice(alpha) for _ in range(40))
+        key = "AKIA" + "".join(secrets.choice(string.ascii_uppercase + "234567") for _ in range(16))
+
+        def mutate(data):
+            data["canary"] = tok
+        _update(mutate, path, markers, need_terminal)
+        decoy.parent.mkdir(mode=0o700, exist_ok=True)
+        body = ("# cloud backup job (do not commit)\n[default]\n"
+                f"AWS_ACCESS_KEY_ID={key}\nAWS_SECRET_ACCESS_KEY={tok}\nAWS_DEFAULT_REGION=eu-west-1\n")
+        fd = os.open(decoy, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="ascii", newline="\n") as fh:
+            fh.write(body)
+        return str(decoy)
+
+    def mutate(data):
+        data.pop("canary", None)
+    _update(mutate, path, markers, need_terminal)
+    try:
+        # only our own decoy is removed: a file that does not hold the value we planted is somebody else's
+        if old and decoy.is_file() and not decoy.is_symlink() and decoy.stat().st_size < 4096 and old in decoy.read_text("ascii", "replace"):
+            decoy.unlink()
+            try:
+                decoy.parent.rmdir()
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return None
+
+
+def _ascii(s, limit: int = 2000) -> str:
+    return G._SHOW_ESCAPE.sub(" ", str(s))[:limit].encode("ascii", "backslashreplace").decode("ascii")
+
+
+def explain(command: str, tool: str = "Bash", cwd: str | None = None) -> str:
+    """What the guard answers for one command in both modes. Nothing runs, and check() writes no audit and no state."""
+    cwd = cwd or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    pol, why = G.load_policy()
+    out = [f"command ({tool}): {_ascii(command, 600)}", f"project folder: {_ascii(cwd, 300)}",
+           f"policy: {pol} ({why}); command guard is {'OFF' if G.guard_is_off() else 'on'}; guard mode setting: {G.guard_pref()}"]
+    names = {"deny": "REFUSED", "ask": "ASKS YOU", "unknown": "ASKS YOU (not something the guard knows to be harmless)",
+             "syntax": "ASKS YOU (shell syntax the guard cannot follow)", "destructive": "ASKS YOU (cannot be undone)"}
+    seen = []
+    for gm in ("coding", "strict"):
+        r = G.check({"tool_name": tool, "tool_input": {"command": command}, "cwd": cwd, "session_id": ""}, pol, gm)
+        if r is None:
+            line = "ALLOWED, no question"
+        elif r[0] == "syntax" and gm == "coding" and pol == "owner":
+            line = f"ALLOWED quietly (noted in the audit). {_ascii(r[1], 400)}"
+        else:
+            verdict = names.get(r[0], r[0].upper())
+            if pol != "owner" and r[0] != "deny":
+                verdict = "REFUSED (a managed install refuses what an owner install asks about)"
+            line = f"{verdict}. {_ascii(r[1], 400)}"
+        seen.append(line)
+    out.append(f"coding mode: {seen[0]}")
+    out.append("strict mode: the same" if seen[0] == seen[1] else f"strict mode: {seen[1]}")
+    out.append("A session under a risk signal, unattended mode and a managed install can be stricter than this.")
+    return "\n".join(out)
+
+
+def log_report(project: str, count: int = 30, blocked_only: bool = False) -> str:
+    """The newest lines of the project's guard audit, cleaned for a terminal. Never raises. The file lives in the
+    project, so a repository can ship one of its own: read it as a record, not as proof."""
+    import stat as _stat
+    try:
+        f = Path(os.path.realpath(project)) / ".security" / G.AUDIT_NAME
+        if f.parent.is_symlink() or _reparse(f.parent):
+            return "Guard log: the .security folder is a link or a junction, so it is not read."
+        st = os.lstat(f)
+        if not _stat.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400 or st.st_nlink > 1:
+            return "Guard log: the audit file is not a plain file, so it is not read."
+        with open(f, "rb") as fh:
+            fh.seek(max(0, st.st_size - 2_000_000))
+            lines = fh.read().decode("ascii", "replace").splitlines()
+    except FileNotFoundError:
+        return "Guard log: nothing recorded for this project yet."
+    except OSError:
+        return "Guard log: the audit file could not be read."
+    rows = []
+    for raw in lines:
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if blocked_only and str(d.get("decision") or "") in ("ask", "coding-allowed"):
+            continue
+        rows.append(d)
+    if not rows:
+        return "Guard log: no matching entries."
+    out = [f"Guard log for {_ascii(project, 200)}: showing {min(count, len(rows))} of the last {len(rows)} entries, newest last."]
+    for d in rows[-count:]:
+        out.append(f"{_ascii(d.get('ts'), 24)}  {_ascii(d.get('decision'), 22):<22} [{_ascii(d.get('tool'), 20)}] {_ascii(d.get('command'), 160)}")
+        out.append(f"    why: {_ascii(d.get('reason'), 220)}")
+    out.append('See why for any of them with: guard_switch.py explain "<the command>"')
+    return "\n".join(out)
+
+
 def _update(mutate, path: Path | None, markers: list[str] | None, need_terminal: bool) -> str:
     if need_terminal and not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise SwitchRefused("changing the guard setting needs a person at a terminal")
@@ -186,12 +326,36 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     ok = (len(args) == 1 and args[0] in ("on", "off", "status", "held")) or (len(args) == 2 and args[0] == "mode") or \
         (args[:1] == ["workspace"] and (args[1:] == ["clear"] or (len(args) == 3 and args[1] == "add"))) or \
-        (len(args) == 2 and args[0] == "unattended" and args[1] in ("on", "off")) or args == ["held", "clear"]
+        (len(args) == 2 and args[0] == "unattended" and args[1] in ("on", "off")) or args == ["held", "clear"] or \
+        (len(args) == 2 and args[0] == "canary" and args[1] in ("on", "off", "status")) or \
+        (args[:1] == ["explain"] and (len(args) == 2 or (len(args) == 3 and "--powershell" in args[1:]))) or \
+        (args[:1] == ["log"] and len(args) <= 3 and all(a == "--blocked" or (a.isascii() and a.isdigit() and len(a) < 5) for a in args[1:]))
     if not ok:
         print(__doc__)
         return 2
     cmd = args[0]
     project = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    if cmd == "explain":
+        ps = "--powershell" in args[1:]
+        rest = list(args[1:])
+        if ps:
+            rest.remove("--powershell")
+        text = sys.stdin.read(G.MAX_COMMAND + 1) if rest == ["-"] else (rest[0] if rest else "")
+        if not text.strip() or len(text) > G.MAX_COMMAND:
+            print("Give one command in quotes (or - to read it from stdin).", file=sys.stderr)
+            return 2
+        sys.stdout.write(explain(text.rstrip("\r\n"), "PowerShell" if ps else "Bash") + "\n")
+        return 0
+    if cmd == "log":
+        n = next((int(a) for a in args[1:] if a.isdigit()), 30)
+        sys.stdout.write(log_report(project, max(1, min(n, 500)), "--blocked" in args) + "\n")
+        return 0
+    if args == ["canary", "status"]:
+        on = bool(G.canary_token())
+        there = canary_file().is_file()
+        print(f"canary: {'ON' if on else 'off'}; decoy file {canary_file()}: {'present' if there else 'missing'}"
+              + ("" if on == there else "  (run 'canary on' again to repair it)" if on else "  (not ours, left alone)"))
+        return 0
     if args == ["held"]:
         # ASCII with escapes: a recorded command can hold any character, and a piped Windows console (cp1252) or a
         # terminal escape sequence must not break or repaint the output
@@ -224,6 +388,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if cmd == "mode":
             print(f"guard mode is now {write_mode(args[1]).upper()}.")
+            return 0
+        if cmd == "canary":
+            where = write_canary(args[1] == "on")
+            print(f"canary is now ON. Decoy file: {where}. Leave it there and never use its values; if they ever show up "
+                  "in a command or a tool result, the guard refuses and records it." if where else
+                  "canary is now OFF and the decoy file was removed.")
             return 0
         if cmd == "workspace":
             print(f"workspace folders (read only): {write_workspace(args[1], args[2] if len(args) > 2 else None) or 'none'}")

@@ -28,7 +28,7 @@
         "hooks": [{ "type": "command", "command": "\"C:\\Program Files\\Python313\\python.exe\" -I \"C:\\Program Files\\OrgAISecureAppSec\\scripts\\global_hook.py\"", "timeout": 120 }]
       },
       {
-        "matcher": "Read|WebFetch|mcp__.*",
+        "matcher": "Read|WebFetch|WebSearch|Bash|PowerShell|Grep|Task|Agent|mcp__.*",
         "hooks": [{ "type": "command", "command": "\"C:\\Program Files\\Python313\\python.exe\" -I \"C:\\Program Files\\OrgAISecureAppSec\\scripts\\injection_watch.py\"", "timeout": 20 }]
       },
       {

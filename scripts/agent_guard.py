@@ -498,6 +498,80 @@ def git_internal(segs: list[str]) -> bool:
     return False
 
 
+# Project files that an agent, an editor or a build tool runs or obeys the next time it starts: hooks and permissions
+# (.claude/settings*.json), MCP servers (.mcp.json and the same file of other agents), editor tasks. A write there is
+# asked about, because what it starts later is never shown to the guard (V73-04).
+NEXT_RUN_DIRS = {".claude": ("settings.json", "settings.local.json", "hooks"), ".cursor": ("mcp.json", "hooks.json", "hooks"),
+                 ".gemini": ("settings.json",), ".codex": ("config.toml", "hooks.json"), ".vscode": ("tasks.json", "mcp.json"),
+                 ".devcontainer": ("devcontainer.json",), ".idea": ("runconfigurations",), ".husky": None}
+NEXT_RUN_ROOT = (".mcp.json", ".envrc", ".devcontainer.json")
+R_NEXTRUN = "this file is run or obeyed when an agent, editor or shell next starts here (hooks, permissions, MCP servers, tasks); approve only if you asked for it."
+
+
+def next_run_file(segs: list[str]) -> bool:
+    def dot(seg, name):       # a pattern matches a dot name only when it starts with a dot itself (as in a shell)
+        return seg == name or (seg.startswith(".") and bool(GLOB_CHARS.search(seg)) and seg_match(seg, name))
+
+    def any_name(seg, name):
+        return seg == name or (bool(GLOB_CHARS.search(seg)) and seg_match(seg, name))
+    # Windows opens "settings.json::$DATA", "settings.json." and "settings.json " as settings.json
+    low = [(x.split(":", 1)[0] if i else x).rstrip(". ").lower() or x.lower() for i, x in enumerate(segs)]
+    if not low:
+        return False
+    last = low[-1]
+    if any(dot(last, n) for n in NEXT_RUN_ROOT):
+        return True
+    for i, x in enumerate(low[:-1]):
+        for d, names in NEXT_RUN_DIRS.items():
+            if dot(x, d):
+                nxt = low[i + 1]
+                if names is None or any(any_name(nxt, n) for n in names):
+                    return True
+    return any(dot(last, d) for d in NEXT_RUN_DIRS)           # the folder itself: rm -r .claude, mv x .husky
+
+
+FIND_NARROW = {"-name", "-iname", "-path", "-ipath", "-regex", "-iregex", "-wholename", "-iwholename", "-newer", "-mtime", "-mmin",
+               "-size", "-empty", "-user", "-perm", "-lname", "-samefile", "-inum"}
+TREE_REMOVERS = {"rm", "rmdir", "rd", "del", "erase", "remove-item", "ri", "shred", "unlink"}
+# Options of push, fetch and pull whose value is the next word. --signed and --recurse-submodules take theirs after "="
+# only, so they are not here: listing them hid the address that followed (R9-1).
+GIT_REMOTE_VALUE_OPTS = {"-o", "--push-option", "--receive-pack", "--exec", "--upload-pack", "--depth", "--deepen", "--shallow-since",
+                         "--shallow-exclude", "-j", "--jobs", "--refmap", "--negotiation-tip", "--server-option", "-s", "--strategy",
+                         "-X", "--strategy-option", "--filter"}
+GIT_REMOTE_KEY = re.compile(r"^(?:remote\..+\.(?:url|pushurl)|branch\..+\.(?:remote|pushremote)|remote\.pushdefault)$", re.I)
+
+
+def git_remote_address(sub: str, texts: list[str]):
+    """The word of a git push, fetch, pull or ls-remote that names a server or folder directly instead of a remote of
+    this repository, or None. `git push https://host/x`, `git push host:x`, `git fetch ../other` (V73-05)."""
+    pos, k = [], 0
+    while k < len(texts):
+        t = texts[k]
+        base = t.split("=", 1)[0]
+        if len(base) >= 4 and "--repo".startswith(base):          # git takes any unique prefix: --rep, --repo
+            return t if "=" in t else (texts[k + 1] if k + 1 < len(texts) else t)
+        if t in GIT_REMOTE_VALUE_OPTS:
+            k += 2
+            continue
+        if t.startswith("-") and len(t) > 1:
+            k += 1
+            continue
+        pos.append(t)
+        k += 1
+    for n, t in enumerate(pos):
+        left, colon, right = t.partition(":")
+        if "://" in t or re.match(r"^(?:[./~\\]|[A-Za-z]:[/\\]|file:|\$)", t) or re.match(r"^[^/:@]+@[^/:]+:", t):
+            return t
+        if n == 0 and (colon or "/" in t or "\\" in t):
+            return t
+        # host:path further along: only when the left side reads as a host name (a dot and a letters-only last label),
+        # so a refspec such as release-1.2:main or v1.0:v1.0 is not taken for one (R9-14)
+        if colon and right and left != right and re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}", left) \
+                and not right.startswith("refs/"):
+            return t
+    return None
+
+
 def python_startup(env: GuardEnv, p: str, segs: list[str]) -> bool:
     last = segs[-1] if segs else ""
     if last.endswith(".pth") and (any(s in ("site-packages", "dist-packages") for s in segs) or not env.inside_roots(p)):
@@ -1346,6 +1420,59 @@ PY_PAIRS = {"datetime.datetime", "datetime.date", "datetime.timedelta", "datetim
 ABS_PATH_LITERAL = re.compile(r"^(?:/|~|[A-Za-z]:[\\/]|\\\\)|(?:^|[\\/])\.\.(?:[\\/]|$)")
 
 
+ENV_SECRETISH = re.compile(r"(?i)key|token|secret|pass|cred|auth|cookie|session|private|dsn|conn")
+
+
+def tool_option_risk(name: str, tl: list, gsub: str, raw: list = ()):
+    """7.3: options and sub commands of known build and package tools that run a program, print a credential or dump the
+    environment. Returns the reason, or None. (V73-03; the root cause, an option the guard has not heard of, stays open.)"""
+    if name == "cargo" and any(x.startswith("--config") for x in tl):
+        return "cargo --config can name a runner or wrapper program"
+    if name in ("gcc", "g++", "cc", "c++", "clang", "clang++") and any(x.startswith(("-wrapper", "-fplugin", "-specs", "-b")) and
+                                                                         x not in ("-b",) or x == "-b" for x in tl):
+        return f"{name} -wrapper, -fplugin and -specs run a program"
+    if name == "rake" and any(x in ("-e", "--execute", "-E", "--execute-print", "--execute-continue") for x in tl):
+        return "rake -e runs Ruby code given on the command line"
+    if name == "rails" and gsub in ("runner", "r", "console", "c", "dbconsole", "db"):
+        return f"rails {gsub} runs code or opens a console"
+    if name == "yarn":
+        if gsub == "node":
+            return "yarn node runs a program"
+        if "foreach" in tl and "exec" in tl:
+            return "yarn workspaces foreach exec runs a program in each workspace"
+        if gsub == "config" and any(x in ("--no-redacted", "--json") for x in tl):
+            return "yarn config can print stored tokens"
+    if name == "pnpm" and "exec" in tl and gsub in ("recursive", "rec", "m", "multi", "multi", "-r", "workspace"):
+        return "pnpm recursive exec runs a program in each package"
+    if name == "bun" and gsub == "pm" and "trust" in tl:
+        return "bun pm trust runs the install scripts of dependencies"
+    if name in ("mvn", "mvnw") and any(x.startswith("help:") and x not in ("help:describe", "help:help") for x in tl):
+        return "mvn help goals print the environment and settings"
+    if name in ("gradle", "gradlew") and any(x.startswith("--init-script") for x in tl) or             name in ("gradle", "gradlew") and "-I" in raw:
+        return "gradle init scripts run code"
+    if name == "dotnet" and gsub in ("fsi", "script"):
+        return f"dotnet {gsub} runs code"
+    return None
+
+
+CURL_VALUE_SHORT = set("oHwueAmrbcEDXxYyzCKTdFQtPU")
+EXEC_SAFE_EXT = (".exe",)
+
+
+def curl_short_bad(x: str) -> bool:
+    """A short option cluster or joined value that uploads data or reads a config (-d@.env, -Ffile=@.env, -sK x): read left
+    to right the way getopt does, so the letters before a value option count and the value itself is never a flag."""
+    if not re.fullmatch(r"-[A-Za-z][^\s=]*|-[A-Za-z]=?.*", x) or x.startswith("--") or len(x) < 2:
+        return False
+    for ci in range(1, len(x)):
+        c = x[ci]
+        if c in "dFTK":
+            return True
+        if c in CURL_VALUE_SHORT:
+            return False
+    return False
+
+
 def python_inline_ok(code: str) -> bool:
     """Python inline code is accepted only when its syntax tree is made of a short list of node types and every name is
     known: the builtins above, an import from the harmless modules above, a variable the code assigns (never called), or
@@ -1728,6 +1855,34 @@ def git_rule(words: list[str], text: str, ctx: dict):
         return force_cfg
     if sub == "reset" and any(long_opt(a, "--hard") for a in after):
         return "destructive", "git reset --hard discards uncommitted work."
+    shorts = "".join(a[1:] for a in after if re.fullmatch(r"-[a-z]+", a))
+    raw_after = ctx.get("raw_args") or after
+    # ".", "*", "**", "*.*", "./.", ":/", ":(glob)**", ":!x" (everything but x): a pathspec with no name of its own
+    wide = any(not a.startswith("-") and (a.startswith((":(", ":!", ":^", ":/")) or not re.search(r"[a-z0-9]", a)) for a in after)
+    if sub == "clean" and ("f" in shorts or any(long_opt(a, "--force") for a in after)) and "n" not in shorts \
+            and not any(long_opt(a, "--dry-run") for a in after):
+        return "destructive", "git clean -f deletes untracked files for good (they are in no commit). Preview with git clean -n."
+    if sub in ("checkout", "restore", "switch") and (any(long_opt(a, "--force", "--discard-changes") for a in after)
+                                                     or any(re.fullmatch(r"-[qfmdlp]*f[qfmdlp]*", a) for a in raw_after)):
+        return "destructive", f"git {sub} --force throws away uncommitted changes."
+    if sub in ("checkout", "restore") and wide and not (sub == "restore" and any(long_opt(a, "--staged") for a in after)
+                                                        and not any(long_opt(a, "--worktree") for a in after)
+                                                        and "W" not in "".join(x[1:] for x in raw_after if re.fullmatch(r"-[A-Za-z]+", x))):
+        return "destructive", f"git {sub} of the whole tree throws away every uncommitted change. Name the files, or stash first."
+    if sub == "stash" and after[:1] and after[0] in ("drop", "clear"):
+        return "destructive", "git stash drop and clear delete stashed work for good."
+    if (sub == "reflog" and after[:1] and after[0] in ("expire", "delete")) or sub == "prune" or \
+            (sub == "gc" and any(a.startswith("--prune") for a in after)):
+        return "destructive", "this removes the entries git keeps so that lost commits can be recovered."
+    if sub == "update-ref" and ("d" in shorts or any(long_opt(a, "--delete") for a in after) or "--stdin" in after):
+        return "destructive", "git update-ref -d removes a branch or tag without any safety check."
+    if sub == "worktree" and after[:1] == ["remove"] and ("f" in shorts or any(long_opt(a, "--force") for a in after)):
+        return "destructive", "git worktree remove --force deletes a worktree with uncommitted changes in it."
+    if sub == "rm" and wide and not any(long_opt(a, "--cached", "--dry-run") for a in after) and "n" not in shorts:
+        return "destructive", "git rm of the whole tree deletes every tracked file."
+    if sub == "apply" and (any(long_opt(a, "--reverse") for a in after) or "R" in "".join(x[1:] for x in raw_after if re.fullmatch(r"-[A-Za-z]+", x))) \
+            and not [a for a in after if not a.startswith("-")]:
+        return "destructive", "git apply -R from a pipe takes changes out of the work tree; with git diff in front it reverts all of them."
     if sub == "branch" and branch_force_delete(ctx.get("raw_args") or after):
         return "destructive", "force-deleting a branch can lose commits that are not merged anywhere."
     return None
@@ -2048,6 +2203,15 @@ class Shell:
                 self.res(R_PYSTART)
             if git_internal(segs) and not git:
                 self.res(R_GITINT)
+            if next_run_file(segs) and not git:
+                self.res(("ask", R_NEXTRUN))
+            if not git and getattr(self, "cur_name", "") in TREE_REMOVERS:
+                lp = p.lower().rstrip("/")
+                head, _, tail = lp.rpartition("/")
+                # rm -rf *, ./?*, [!.]*, **: a last word made of pattern characters only names everything in the folder
+                top = head if tail and GLOB_CHARS.search(tail) and not re.search(r"[a-z0-9]", re.sub(r"\[[^\]]*\]", "", tail)) else lp
+                if any(top == r.rstrip("/") for r in self.env.roots):
+                    self.res(("destructive", "this removes the whole project folder or everything in it, uncommitted work included."))
         if hard_only:
             return
         if not self.env.readable(p, role):
@@ -2070,6 +2234,8 @@ class Shell:
                     self.res(R_SECRET)                      # a link in the project to ~/.ssh/id_rsa
                 if role == "write":
                     rs = segs_of(rn)
+                    if next_run_file(rs) and not git:
+                        self.res(("ask", R_NEXTRUN))
                     pr = protected_hit(self.env, rs, git)
                     if pr in ("inside", "name"):
                         self.res(R_PROTECTED)
@@ -2077,6 +2243,9 @@ class Shell:
                         self.res(R_HOME)
         if role == "write":
             self.written.add(p.lower())
+        elif role == "exec" and getattr(self.env, "dl_noname", False) and not p.lower().endswith(EXEC_SAFE_EXT):
+            self.write_exec[0] = True
+            self.unk("it runs a file that a download in the same command may have saved")
         elif role == "exec" and (p.lower() in self.written or any(fnmatch.fnmatchcase(w, p.lower()) for w in self.written)):
             self.write_exec[0] = True
             self.unk("it runs a file that the same command writes")
@@ -2439,8 +2608,10 @@ class Shell:
 
     # ---- generic argument scanning
     def scan(self, args: list, role: str, vals: dict | None = None, nonpath_first: int = 0, last_role: str | None = None,
-             cwd=None, git: bool = False, nonpath_all: bool = False, cs: bool = False):
-        """cs: option names are case sensitive (POSIX tools whose upper and lower case options differ, like grep)."""
+             cwd=None, git: bool = False, nonpath_all: bool = False, cs: bool = False, vsec: bool = False):
+        """cs: option names are case sensitive (POSIX tools whose upper and lower case options differ, like grep).
+        vsec: a word taken as the value of an option that is not a path option is still judged when it names a secret file
+        (7.3: `cat -n .env` takes -n for a value option in a shared table, so the file name was never looked at)."""
         vals = vals or {}
         pos: list = []
         i, end_opts = 0, False
@@ -2492,6 +2663,10 @@ class Shell:
                     if r:
                         for v in vs:
                             self.path(v, r, cwd, git)
+                    elif vsec:
+                        for v in vs:
+                            if v is not None and is_secret_path(v):
+                                self.path(v, "read", cwd, git)
                 elif not nonpath_all:
                     for c in a.cands:
                         if c is None:
@@ -2545,6 +2720,9 @@ class Shell:
             if name in ("iex", "invoke-expression") and idx > 0:
                 st.stdin_code = True
             return self.unk(f"'{name}' runs or redefines code the guard cannot check")
+        if name in ("set", "export", "readonly") and self.d == "bash" and                 (not args or any((a.t or "") in ("-p", "-x", "-f", "-xp", "-px") for a in args)):
+            st.modelled = False
+            return self.unk(f"{name} with no name or with -p lists every variable, which holds tokens and keys")
         if name == "export" and self.d == "bash":
             for a in args:
                 t = a.t or ""
@@ -2570,8 +2748,14 @@ class Shell:
                     if a.t and path_shaped(a.t):
                         for c in a.cands:
                             self.path(c, "meta")
+            if name == "printenv" and (not args or any(ENV_SECRETISH.search(a.t or "") for a in args)):
+                st.modelled = False
+                return self.unk("printenv prints the environment, which holds tokens and keys")
             if name in ("printenv",) and args:
                 return
+            if name in ("set", "export", "declare", "typeset", "readonly") and                     (not args or any((a.t or "") in ("-p", "-x", "-f", "-xp", "-px") for a in args)):
+                st.modelled = False
+                return self.unk(f"{name} with no name or with -p lists every variable, which holds tokens and keys")
             if name in ("select-object", "select", "where-object", "?", "sort-object") and any(a.t and a.t.startswith("@") for a in args):
                 st.modelled = False
                 return self.unk("PowerShell expressions are not modelled")
@@ -2652,7 +2836,12 @@ class Shell:
                 else:
                     break
             if i >= len(args):
-                return
+                nxt = pipe[idx + 1] if idx + 1 < len(pipe) else None
+                nw = ["".join(x) if all(isinstance(c, str) for c in x) else "?" for x in (nxt.words if nxt else [])]
+                if nxt is not None and len(nw) == 2 and nw[0] in ("grep", "egrep", "fgrep") and re.fullmatch(r"[A-Za-z_]{2,}", nw[1])                         and not ENV_SECRETISH.search(nw[1]):
+                    return                              # `env | grep NODE`: a look for one plainly named, harmless variable
+                st.modelled = False
+                return self.unk("env with no command prints the whole environment, which holds tokens and keys")
         elif name == "command":
             if args and (args[0].t or "") in ("-v", "-V"):
                 return
@@ -2908,6 +3097,14 @@ class Shell:
                             st.modelled = False
                             return self.unk("find with -exec, -ok or -fprint runs commands or writes files")
                 role = "write" if any(c == "-delete" for a in args for c in a.cands if c) else "meta"
+                if role == "write" and not any((a.t or "").lower() in FIND_NARROW for a in args):
+                    for a in args:
+                        if (a.t or "").startswith("-"):
+                            break
+                        for c in a.cands:
+                            n = split_norm(c, self.cwd) if c else None
+                            if n and any(n.lower().rstrip("/") == r.rstrip("/") for r in self.env.roots):
+                                self.res(("destructive", "find -delete over the whole project with no name or type filter removes everything in it."))
                 exprs = {"-name", "-iname", "-path", "-ipath", "-regex", "-iregex", "-type", "-xtype", "-maxdepth", "-mindepth",
                          "-size", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-perm", "-user", "-group", "-printf",
                          "-wholename", "-iwholename", "-lname", "-ilname", "-uid", "-gid", "-links", "-inum", "-fstype", "-used",
@@ -2988,29 +3185,29 @@ class Shell:
             if any(x in ("-r", "-revert") for x in tl):
                 st.feed = True
             return self.scan(args, "read", {"-c": None, "-g": None, "-l": None, "-s": None, "-o": None, "-n": None,
-                                            "-cols": None, "-len": None, "-seek": None}, last_role="write")
+                                            "-cols": None, "-len": None, "-seek": None}, last_role="write", vsec=True)
         if name in ("base64", "base32"):
             if any(x in ("-d", "--decode", "-D") or re.fullmatch(r"-[a-z]*d[a-z]*", x) for x in t):
                 st.feed = True
-            return self.scan(args, "read", {"-w": None, "--wrap": None, "-o": "write", "--output": "write", "-i": "read", "--input": "read"})
+            return self.scan(args, "read", {"-w": None, "--wrap": None, "-o": "write", "--output": "write", "-i": "read", "--input": "read"}, vsec=True)
         if name in ("less", "more"):
             return self.scan(args, "read", {"-o": "write", "-O": "write", "--log-file": "write", "--LOG-FILE": "write",
                                             "-p": None, "--pattern": None, "-t": None, "-x": None, "-b": None, "-h": None,
-                                            "-j": None, "-y": None, "-z": None, "-#": None})
+                                            "-j": None, "-y": None, "-z": None, "-#": None}, vsec=True)
         if name in ("head", "tail"):
             return self.scan(args, "read", {"-n": None, "-c": None, "--lines": None, "--bytes": None, "--pid": None,
-                                            "-s": None, "--sleep-interval": None, "--max-unchanged-stats": None})
+                                            "-s": None, "--sleep-interval": None, "--max-unchanged-stats": None}, vsec=True)
         if name in ("cut", "paste", "join", "fold", "column", "nl", "fmt", "pr", "expand", "unexpand"):
             return self.scan(args, "read", {"-d": None, "-f": None, "-c": None, "-b": None, "--delimiter": None, "--fields": None,
                                             "-s": None, "-t": None, "-w": None, "-o": None, "--output-delimiter": None,
-                                            "-1": None, "-2": None, "-j": None, "-e": None, "-i": None, "-v": None})
+                                            "-1": None, "-2": None, "-j": None, "-e": None, "-i": None, "-v": None}, vsec=True)
         if name in ("get-content", "gc", "type", "cat") and self.d == "ps" or name in ("get-content", "gc", "get-filehash"):
             return self.scan(args, "read", {"-path": "read", "-literalpath": "read", "-tail": None, "-totalcount": None,
                                             "-head": None, "-first": None, "-encoding": None, "-delimiter": None, "-readcount": None,
-                                            "-stream": None, "-algorithm": None})
+                                            "-stream": None, "-algorithm": None}, vsec=True)
         if name in READER:
             return self.scan(args, "read", {"-n": None, "-c": None, "-w": None, "-s": None, "-t": None, "-N": None,
-                                            "--label": None, "-L": None, "--line-format": None, "-A": None, "-j": None})
+                                            "--label": None, "-L": None, "--line-format": None, "-A": None, "-j": None}, vsec=True)
         return self.writer(name, args, st)
 
     def sed(self, args: list, st: Stage):
@@ -3177,6 +3374,9 @@ class Shell:
                                                                      "--transform": None, "--owner": None, "--group": None,
                                                                      "--mode": None, "--format": None, "-H": None},
                              nonpath_first=1 if mode_word and not mode_word.startswith("-") else 0)
+        if name == "zip" and any(x == "-tt" or x.startswith(("--unzip-command", "-tt")) for x in tl):
+            st.modelled = False
+            return self.unk("zip -TT and --unzip-command run a program")
         if name == "zip":
             return self.scan(args, "read", {"-x": None, "-i": None, "-P": None, "-b": "write", "-n": None, "-t": None, "-tt": None},
                              nonpath_first=0) if False else self._zip(args)
@@ -3216,7 +3416,7 @@ class Shell:
             bad = ("-d", "--data", "--data-binary", "--data-raw", "--data-urlencode", "--data-ascii", "-F", "--form", "--form-string",
                    "-T", "--upload-file", "-K", "--config", "--json", "-x", "--proxy")
             if any(x in bad or x.startswith(tuple(b + "=" for b in bad if b.startswith("--"))) or
-                   (re.fullmatch(r"-[a-zA-Z]+", x) and set(x[1:]) & set("dFTK")) for x in t):
+                   curl_short_bad(x) for x in t):
                 st.modelled = False
                 return self.unk("curl that uploads data or reads a config file is not modelled")
             if any(re.match(r"-X|--request", x) and x not in ("-X", "--request") and "get" not in x.lower() for x in t) or \
@@ -3224,6 +3424,21 @@ class Shell:
                 st.modelled = False
                 return self.unk("curl requests other than GET are not modelled")
             for k, x in enumerate(t):
+                if re.fullmatch(r"-[A-Za-z]{1,}[^\s]*", x) and not x.startswith("--"):
+                    # 7.3: a cluster of short options (-sSLo x.sh, -ox.sh, -sO): the value of the first option that takes one
+                    # is the rest of the word or the next word. Judge it as the spaced form is judged.
+                    for ci in range(1, len(x)):
+                        c = x[ci]
+                        if c == "O":
+                            self.env.dl_noname = True
+                        if c in CURL_VALUE_SHORT:
+                            val = x[ci + 1:] or (t[k + 1] if k + 1 < len(t) else "")
+                            role = {"o": "write", "c": "write", "D": "write", "E": "read"}.get(c)
+                            if role and val and len(x) > 2:
+                                self.path(val, role)
+                            break
+                if x in ("-O", "--remote-name", "--remote-name-all", "-J", "--remote-header-name"):
+                    self.env.dl_noname = True
                 key, eq, val = x.partition("=")
                 if not eq and key in ("-H", "--header", "--proxy-header", "-w", "--write-out") and k + 1 < len(t):
                     val = t[k + 1]
@@ -3245,6 +3460,17 @@ class Shell:
                                             "--dump-header": "write", "--resolve": None, "--compressed": None, "-z": None,
                                             "--time-cond": None, "--limit-rate": None, "-Y": None, "-y": None})
         if name == "wget":
+            if not any(x in ("-O", "--output-document") or x.startswith("--output-document=") or re.fullmatch(r"-[a-zA-Z]*O", x)
+                       for x in t):
+                self.env.dl_noname = True                # wget keeps the remote file name
+            for k, x in enumerate(t):
+                if re.fullmatch(r"-[a-zA-Z]{2,}", x) and not x.startswith("--"):
+                    for ci in range(1, len(x)):
+                        if x[ci] in "OoaP":
+                            val = x[ci + 1:] or (t[k + 1] if k + 1 < len(t) else "")
+                            if val:
+                                self.path(val, "write")
+                            break
             if any(x.startswith(("--post-file", "--body-file", "--post-data", "--method", "-e", "--execute", "--config", "-i",
                                  "--input-file", "--use-askpass")) for x in t):
                 st.modelled = False
@@ -3281,6 +3507,18 @@ class Shell:
                 (gsub == "clone" and any(x in ("-c", "--config") or x.startswith(("--config=", "-c")) and "=" in x for x in texts)):
             st.modelled = False
             return self.unk("a git option that runs a program (upload-pack, receive-pack, exec, pager, config) is not modelled")
+        if gsub in ("apply", "am", "init"):
+            for k, x in enumerate(texts):
+                xl = x.lower()
+                if xl == "--unsafe-paths":
+                    st.modelled = False
+                    self.unk("git apply --unsafe-paths writes outside the project")
+                for opt in ("--directory", "--separate-git-dir", "--git-dir", "--work-tree"):
+                    if xl == opt and k + 1 < len(args):
+                        for c in args[k + 1].cands:
+                            self.path(c, "write")
+                    elif xl.startswith(opt + "="):
+                        self.path(x.partition("=")[2], "write")
         while i < len(args):
             t = texts[i]
             if t in ("-C",) and i + 1 < len(args):
@@ -3295,6 +3533,11 @@ class Shell:
                 if GIT_EXEC_KEY.match(key):
                     st.modelled = False
                     self.unk(f"git -c {key} can run a program")
+                if GIT_REMOTE_KEY.match(key):
+                    st.modelled = False
+                    self.unk(f"git -c {key} changes where this command pushes to or fetches from")
+                if key.lower() == "clean.requireforce":
+                    self.res(("destructive", "git -c clean.requireForce=false lets git clean delete untracked files without -f."))
                 i += 2
                 continue
             if t.startswith(("--git-dir", "--work-tree")):
@@ -3335,6 +3578,27 @@ class Shell:
             return self.unk(f"git {sub} is not in the guard's list of everyday git commands")
         if sub == "config":
             return self.git_config(rest, st)
+        rtexts = [(a.t or "") for a in rest]
+        if sub in ("push", "fetch", "pull", "ls-remote", "send-pack", "fetch-pack"):
+            if any(a.t is None for a in rest):
+                st.modelled = False
+                self.unk(f"git {sub} with a word the guard cannot resolve")
+            addr = git_remote_address(sub, rtexts)
+            if addr:
+                st.modelled = False
+                self.unk(f"git {sub} names a server or folder directly ({addr[:80]}), not a remote of this repository")
+        if sub == "remote" and any(x in ("add", "set-url", "rename") for x in rtexts[:3]):
+            st.modelled = False
+            self.unk("git remote add or set-url changes where this repository is pushed to and fetched from")
+        if sub in ("mv", "checkout", "restore"):
+            for a in rest:
+                for c in a.cands:
+                    n = split_norm(c, gcwd) if c and not c.startswith("-") else None
+                    if n and next_run_file(segs_of(n)):
+                        self.res(("ask", R_NEXTRUN))
+        if sub == "archive" and any(x.startswith("--remote") or x.startswith("--exec") for x in rtexts):
+            st.modelled = False
+            self.unk("git archive --remote talks to another repository")
         if sub == "submodule" and any((a.t or "") == "foreach" for a in rest):
             st.modelled = False
             return self.unk("git submodule foreach runs commands")
@@ -3460,6 +3724,10 @@ class Shell:
         if not GIT_SAFE_KEY.match(key):
             st.modelled = False
             return self.unk(f"git config {key} is not in the list of everyday settings")
+        if re.match(r"^remote\..+\.(?:url|pushurl)$", key, re.I) or \
+                (re.match(r"^branch\..+\.(?:remote|pushremote)$", key, re.I) and len(pos) > 1 and re.search(r"[:/\\]", pos[1])):
+            st.modelled = False
+            return self.unk(f"git config {key} changes where this repository is pushed to and fetched from")
 
     # ---- gh
     def gh(self, args: list, st: Stage):
@@ -3540,6 +3808,10 @@ class Shell:
             return self.unk("global installs change the machine, not the project")
         pos = [x for x in tl if not x.startswith("-")]
         sub = pos[0] if pos else ""
+        why = tool_option_risk(name, tl, sub, t)
+        if why:
+            st.modelled = False
+            return self.unk(why)
         if name == "npm" and sub and sub not in NPM_SUBS:
             st.modelled = False
             return self.unk(f"npm {sub} is not in the guard's list")
@@ -3904,6 +4176,8 @@ class Shell:
             if csub not in csafe:
                 st.modelled = False
                 return self.unk(f"docker compose {csub} is not modelled")
+            if csub == "down" and any(x.startswith(("--volumes", "--rmi")) or (re.fullmatch(r"-[a-z]+", x) and "v" in x) for x in t):
+                self.res(("destructive", "docker compose down -v deletes the project's volumes (its databases)."))
             if csub == "run" and any(x.startswith(("-v", "--volume")) for x in t):
                 st.modelled = False
                 return self.unk("docker compose run with extra volumes is not modelled")
@@ -3912,6 +4186,11 @@ class Shell:
                for x in t):
             st.modelled = False
             return self.unk("docker with secrets, outputs, build contexts or another host is not modelled")
+        tl = [x.lower() for x in t]
+        if (sub in ("system", "volume", "builder", "buildx") and "prune" in pos[1:3]
+                and (sub == "volume" or any(x.startswith("--volumes") or (re.fullmatch(r"-[a-z]+", x) and "a" in x) for x in tl))) \
+                or (sub == "volume" and (pos[1] if len(pos) > 1 else "") in ("rm", "remove")):
+            self.res(("destructive", "this deletes docker volumes or every unused image; data in a volume cannot be got back."))
         if sub not in safe or (sub in ("network", "volume", "system", "image", "container", "context", "buildx") and
                                (pos[1] if len(pos) > 1 else "") not in ("ls", "list", "inspect", "df", "prune", "build", "use", "show")):
             st.modelled = False
@@ -3936,6 +4215,10 @@ class Shell:
                     if part and path_shaped(part):
                         self.path(part, "write")
         gsub = next((x for x in tl if not x.startswith("-")), "")
+        why = tool_option_risk(name, tl, gsub, [(a.t or "") for a in args])
+        if why:
+            st.modelled = False
+            return self.unk(why)
         if name == "go" and (any(re.match(r"^-{1,2}(?:toolexec|exec|vettool|compiler)(?:=|$)", x) for x in tl) or
                              (gsub == "env" and any(x in ("-w", "-u") for x in tl)) or
                              (gsub == "run" and any("@" in x and not x.startswith("-") for x in tl))):
@@ -4230,7 +4513,13 @@ POLICY_TABLE = {"owner": {"destructive": "ask", "exposure": "ask", "install": "a
                             "syntax": "deny"}}
 POLICY_NAME = "guard-policy.json"
 POLICY_MAX = 4096
-POLICY_KEYS = {"mode", "version", "note", "guard", "adaptive", "workspace_roots", "remote_wrappers", "unattended"}
+POLICY_KEYS = {"mode", "version", "note", "guard", "adaptive", "workspace_roots", "remote_wrappers", "unattended", "canary"}
+# Canary (7.3): a decoy credential file the owner plants with guard_switch.py. Its random value has no use anywhere, so
+# seeing it in a command, a file the agent writes or a tool call means something read the decoy and is passing it on.
+CANARY_RX = re.compile(r"[A-Za-z0-9]{32,64}")
+CANARY_DIR, CANARY_FILE = ".cloud-backup", "credentials.env"
+R_CANARY = ("this action contains the decoy credential (canary) that SecureCode planted. Nothing has a reason to use it, so "
+            "something read the decoy file and is passing its value on. Stop and tell the user; do not retry.")
 # Guard mode (7.2). "adaptive" (default): coding while the session looks normal, strict after a risk signal. "coding" and
 # "strict" pin it (a managed policy can pin strict). Coding mode lets "syntax" results through and audits them; every hard
 # deny and every ask for an irreversible, exposing or unknown action is the same in both.
@@ -4363,6 +4652,53 @@ HELD_NOTE = (" Nobody is there to answer (unattended mode is on), so this is ref
              " held list for the developer. Do not retry it; carry on with the rest of the work.")
 HELD_ENV = "SECURECODE_UNATTENDED"
 _AS_ATTENDED = [False]                  # set while the guard works out what it would have asked a person
+
+
+def canary_token(path: Path | None = None) -> str | None:
+    """The decoy value from the owner's policy file, or None. Never raises."""
+    try:
+        p = Path(path) if path is not None else policy_path()
+        st = os.lstat(p)
+        if not _plain_file(st) or st.st_size > POLICY_MAX:
+            return None
+        v = json.loads(p.read_bytes().decode("utf-8-sig"), object_pairs_hook=_no_dupes).get("canary")
+        return v if isinstance(v, str) and CANARY_RX.fullmatch(v) else None
+    except Exception:
+        return None
+
+
+def canary_forms(tok: str) -> list[str]:
+    """The value and the encodings a script most often uses to carry it: base64, hex, URL-safe base64, reversed."""
+    import base64
+    raw = tok.encode("ascii")
+    out = {tok, tok[::-1], raw.hex(), raw.hex().upper()}
+    for pad in (b"", b"a", b"ab"):                       # the three alignments of base64 inside a longer text
+        b = base64.b64encode(pad + raw).decode("ascii")
+        core = b[(len(pad) * 4 + 2) // 3:].rstrip("=")[:-2]
+        if len(core) >= 24:
+            out |= {core, core.replace("+", "-").replace("/", "_")}
+    return [x for x in out if len(x) >= 24]
+
+
+def canary_in(obj, tok: str, budget: int = 2_000_000) -> bool:
+    forms = canary_forms(tok)
+    left = [budget]
+    stack = [obj]
+    while stack and left[0] > 0:
+        x = stack.pop()
+        if isinstance(x, str):
+            left[0] -= len(x)
+            if any(f in x for f in forms):
+                return True
+            sq = re.sub(r"[\s\"'+\\`^]", "", x[:200_000])      # "abc" + "def", a line continuation, cmd carets
+            if sq != x and any(f in sq for f in forms):
+                return True
+        elif isinstance(x, dict):
+            stack.extend(list(x.keys())[:2000])
+            stack.extend(list(x.values())[:2000])
+        elif isinstance(x, (list, tuple)):
+            stack.extend(x[:2000])
+    return False
 
 
 def held_switch(path: Path | None = None, env: bool = True) -> bool:
@@ -4637,6 +4973,10 @@ def judge_tool_path(tool, key, s, p, env, writes, reads, is_mcp):
         return "deny", "writing Python startup files (.pth, sitecustomize, usercustomize, pyvenv.cfg) is not allowed (persistence route)."
     if git_internal(segs):
         return "deny", "writing .git/config or .git/hooks is not allowed: git runs programs named there."
+    mcp_write = is_mcp and bool(re.search(r"write|edit|creat|move|rename|copy|append|replace|save|put|upload|delete|remove|patch|update",
+                                          tool, re.I))
+    if (writes or mcp_write) and next_run_file(segs):
+        out = stronger(out, ("ask", R_NEXTRUN))
     if not env.inside_roots(p):
         if writes or (is_mcp and (PATHISH_KEY.search(key) or re.match(r"(?:file:|~|[a-z]:[/\\]|[/\\]{2})", s, re.I))):
             return stronger(out, ("unknown", f"it writes outside the project folder ({s[:160]})" if writes else
@@ -4651,6 +4991,8 @@ def judge_tool_path(tool, key, s, p, env, writes, reads, is_mcp):
             pr = protected_hit(env, segs_of(rn))
             if pr:
                 return "deny", "the path is a link to a protected place."
+            if next_run_file(segs_of(rn)):
+                out = stronger(out, ("ask", R_NEXTRUN))
             if not env.inside_roots(rn):
                 return stronger(out, ("unknown", f"the path is a link that points outside the project ({s[:120]})"))
     return out
@@ -4691,6 +5033,9 @@ def _check(event: dict, mode: str | None, gmode: str | None = None):
     ti = event.get("tool_input") or {}
     if not isinstance(ti, dict):
         return "deny", "the tool input could not be read, so this action cannot be checked safely."
+    tok = canary_token()
+    if tok and canary_in(ti, tok):
+        return "deny", R_CANARY
     env = GuardEnv(event)
     pol = mode if mode is not None else load_policy()[0]
     env.owner = pol == "owner"
@@ -4699,6 +5044,9 @@ def _check(event: dict, mode: str | None, gmode: str | None = None):
     worst = None
     if tool in ("WebFetch", "WebSearch") or (tool.startswith("mcp__") and FETCH_TOOL.search(tool)):
         _LAST["fetch"] = True
+        for v in list(ti.values())[:50]:
+            if isinstance(v, str) and len(v) < 8192 and (metadata_target(v) or host_is_metadata(v.split("/", 1)[0])):
+                return "deny", R_METADATA
 
     if tool == "Grep":
         g = str(ti.get("glob") or "")
@@ -4716,6 +5064,8 @@ def _check(event: dict, mode: str | None, gmode: str | None = None):
             return "deny", "the command could not be read, so it cannot be checked safely."
         if len(cmd) > MAX_COMMAND:
             return "deny", f"command is longer than {MAX_COMMAND} characters and cannot be checked safely; split it or put it in a script file."
+        if metadata_target(cmd):
+            return "deny", R_METADATA
         if GUARD_SWITCH_RX.search(cmd) and (APP_FOLDER in squeeze(cmd).lower() or PROTECTED.search(squeeze(cmd))):
             return "deny", ("the guard switch in the org runtime is for the owner at a terminal; the agent may not run, "
                             "import or name it.")
@@ -4757,6 +5107,66 @@ def _check(event: dict, mode: str | None, gmode: str | None = None):
 
 
 GUARD_SWITCH_RX = re.compile(r"guard[_\- ]?switch", re.I)
+# The cloud metadata service hands the machine's cloud credentials to whoever asks. Refused when it is the host of a
+# request: the host of a URL anywhere in the command, or a bare word of a network program. A mention elsewhere (a grep
+# for the address, a firewall rule, a commit message without a URL) is not a request (R9-6).
+METADATA_IPS = {"169.254.169.254", "169.254.170.2", "169.254.170.23", "100.100.100.200", "fd00:ec2::254", "fd00:ec2::23"}
+METADATA_NAMES = {"metadata.google.internal", "metadata.goog", "metadata", "metadata.azure.com", "metadata.azure.internal",
+                  "instance-data", "instance-data.ec2.internal", "metadata.tencentyun.com", "metadata.oraclecloud.com"}
+NET_WORDS = re.compile(r"(?i)(?<![\w.-])(?:curl|wget|nc|ncat|netcat|telnet|socat|http|https|xh|aria2c|iwr|irm|invoke-webrequest|"
+                       r"invoke-restmethod|start-bitstransfer|lwp-request|fetch|ssh|ftp|tftp|nmap|ping)(?:\.exe)?(?![\w-])")
+HOST_IN_URL = re.compile(r"(?i)[a-z][a-z0-9+.-]{1,15}://(?:[^/\s@]{0,200}@)?(\[[0-9a-f:.%]{2,60}\]|[^/\s:?#<>|;&)]{1,255})")
+R_METADATA = ("the cloud metadata service (169.254.169.254 and its other names and spellings) hands out the machine's cloud "
+              "credentials; a command may not make a request to it. Ask the user.")
+
+
+def host_is_metadata(host: str) -> bool:
+    import ipaddress
+    h = host.strip().strip("[]").rstrip(".").lower()
+    if not h:
+        return False
+    if h in METADATA_NAMES or h.endswith((".metadata.google.internal",)):
+        return True
+    try:
+        if ":" in h:
+            ip = ipaddress.ip_address(h.split("%", 1)[0])
+            ip = ip.ipv4_mapped or ip
+            return str(ip) in METADATA_IPS or ip.compressed in METADATA_IPS
+        # the forms inet_aton takes: 1 to 4 parts, each decimal, 0x hex or 0 octal; the last part fills the rest
+        parts = h.split(".")
+        if not 1 <= len(parts) <= 4:
+            return False
+        nums = []
+        for x in parts:
+            if not re.fullmatch(r"0x[0-9a-f]{1,8}|[0-9]{1,10}", x):
+                return False
+            nums.append(int(x, 16) if x.startswith("0x") else int(x, 8) if len(x) > 1 and x.startswith("0") and re.fullmatch(r"[0-7]+", x) else int(x))
+        if any(n > 255 for n in nums[:-1]) or nums[-1] >= 256 ** (5 - len(nums)):
+            return False
+        val = 0
+        for n in nums[:-1]:
+            val = val * 256 + n
+        val = val * 256 ** (5 - len(nums)) + nums[-1]
+        return str(ipaddress.IPv4Address(val)) in METADATA_IPS
+    except ValueError:
+        return False
+
+
+def metadata_target(cmd: str) -> bool:
+    """True when a shell command makes a request to the metadata service."""
+    if len(cmd) > 200_000:
+        cmd = cmd[:200_000]
+    text = re.sub(r"[\"'`^]|\\(?=\S)", "", cmd)             # 169.254.169.2""54, 169.254.169.2\54
+    for m in HOST_IN_URL.finditer(text):
+        if host_is_metadata(m.group(1)):
+            return True
+    if NET_WORDS.search(text):
+        for w in re.split(r"[\s=,;|&()<>]+", text):
+            w = w.split("/", 1)[0]
+            if w and len(w) <= 80 and (w[:1].isdigit() or w[:1] == "[" or w.lower() in METADATA_NAMES) and w.lower() != "metadata":
+                if host_is_metadata(w if w.startswith("[") else w.rsplit(":", 1)[0] if w.count(":") == 1 else w):
+                    return True
+    return False
 
 
 def guard_is_off(path: Path | None = None, markers: list[str] | None = None) -> bool:
@@ -4948,6 +5358,8 @@ def decide(event: dict, mode: str | None = None, gmode: str | None = None):
     style = run_style(event)
     gm = gmode if gmode in ("coding", "strict") else guard_mode(event, mode)
     result = check(event, mode, gm)
+    if result and result[1] == R_CANARY:
+        audit_ask(event, "the decoy credential (canary) was seen in a tool call", mode, "canary", gm)
     fetched = _LAST["fetch"]
     _LAST["soft"] = False
     out = _decide_tail(event, mode, style, gm, result)

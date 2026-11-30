@@ -230,8 +230,29 @@ with a registry, config, prefix or package option or a brace word that hides one
 
 Not covered, in any mode: a package manager or verb the guard has no install model for (`npm update`, `pnpm update`,
 `pip download`, `pip wheel`, `composer create-project`, `poetry self add`, `yarn workspaces foreach add`),
-installing a local folder or archive by path (`npm i ./x.tgz`, `pip install ./x.whl`), and project-level
-`.claude/settings.json` and `.mcp.json` writes.
+and installing a local folder or archive by path (`npm i ./x.tgz`, `pip install ./x.whl`).
+
+### What 7.3 added to the questions
+
+- **Files that run at the next start.** A write to the project's `.claude/settings.json`, `.claude/settings.local.json`,
+  `.claude/hooks/`, `.mcp.json`, `.cursor/mcp.json`, `.cursor/hooks.json`, `.gemini/settings.json`, `.codex/config.toml`,
+  `.vscode/tasks.json`, `.devcontainer/devcontainer.json`, `.envrc` or `.husky/` asks first, from the file tools and from
+  the shell. These files hold hooks, permissions, MCP servers and tasks that start later, where the guard never sees
+  them. Reading, diffing and committing them stays quiet. `CLAUDE.md` and `AGENTS.md` are not on this list: agents
+  update them all day, and the gate's instruction-file scan is the check for those.
+- **Where git sends the repository.** `git push`, `fetch`, `pull` and `ls-remote` with an address on the command line
+  (a URL, `host:path`, a folder) ask; so do `git remote add`, `git remote set-url` and `git config remote.<name>.url`.
+  A push to a remote the repository already has (`git push origin main`) stays quiet. This does not check where that
+  remote points: a remote that was added by hand before is trusted.
+- **Work that can not be got back** asks, the way `git reset --hard` always did: `git clean -f`, `git checkout` or
+  `git restore` of the whole tree, `--force` on checkout and switch, `git stash drop` and `clear`, `git reflog expire`,
+  `git gc --prune`, `git update-ref -d`, `git worktree remove --force`, `git rm -r .`, `rm -rf .` or `rm -rf *` at the
+  project root, `docker system prune -a` or `--volumes`, `docker volume prune` and `rm`, `docker compose down -v`.
+  One file (`git restore src/app.py`), a dry run (`git clean -n`) and a build folder (`rm -rf build`) stay quiet.
+  A managed install refuses these. The list is a list: `find . -delete` and a script that deletes are not on it.
+- **The cloud metadata address** (`169.254.169.254`, its decimal, hex and IPv6 spellings and the names the clouds give
+  it) is refused in a shell command, because it hands out the machine's cloud credentials. A host name that merely
+  resolves to it is not seen.
 
 ### Turning only the command guard on or off
 
@@ -247,7 +268,25 @@ py -I guard_switch.py workspace add <folder>
 py -I guard_switch.py workspace clear
 py -I guard_switch.py unattended on|off
 py -I guard_switch.py held
+py -I guard_switch.py explain "<command>"
+py -I guard_switch.py log [count] [--blocked]
+py -I guard_switch.py canary on|off|status
 ```
+
+**explain** (7.3) prints what the guard would answer for one command, in coding and in strict mode, with the reason.
+Nothing is run and nothing is written to the audit. Add `--powershell` for a PowerShell command, or give `-` and pipe
+the command in when quoting is awkward. Use it when the guard asked and you want to know why, or to attach to a bug
+report. **log** (7.3) prints the newest questions and refusals recorded for the project you are in
+(`.security/guard-audit.jsonl`), cleaned for a terminal; `--blocked` leaves out plain questions.
+
+**canary** (7.3, off by default) plants a decoy credential file, `.cloud-backup/credentials.env` in your home folder,
+with a random value that nothing uses. The value is kept in the policy file, which the agent can not read. If it ever
+appears in a command, in a file the agent writes, in an MCP call or a web request (also as base64, hex, reversed or
+split by quotes), the guard refuses the action and writes a `canary` line to the audit; if it appears in the output of a
+tool, the shield masks it and tells the agent to stop and report. It answers one question: did something go looking
+for credentials on this machine. It is a tripwire, not a wall. A program that reads the decoy and sends it away by
+itself, without the value passing through a tool call, is not seen, and an encoding outside the ones listed passes.
+`canary off` removes the value and the decoy file; a file there that is not the decoy is never overwritten or removed.
 
 Off switches off the `PreToolUse` command guard (`agent_guard.py`) and nothing else. The secure-coding rules, the check
 after every edit, the stop gate, the secret shield, the injection watch, "Run Security Test", "Run Advisory QA", the

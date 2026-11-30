@@ -7,11 +7,11 @@ authors:
     alias: "SFA"
     affiliation: "NexaForge"
     email: "nexaforge.services@gmail.com"
-date-released: 2026-11-26
+date-released: 2026-11-30
 url: "https://github.com/farhan6667/securecode"
 repository-code: "https://github.com/farhan6667/securecode"
 license: MIT
-version: 7.2.0
+version: 7.3.0
 keywords:
   - secure coding
   - AI coding agent security
