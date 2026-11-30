@@ -83,20 +83,24 @@ edits `.mcp.json`, adds a git remote or runs `git clean -fdx`.
 
 ## Tests and review
 
-- Tests: 9,531 passed and 16 skipped on Windows with Python 3.14 and pytest 8.4.2 on 2026-11-29 (9,340 in the main
-  run and 191 for the skill scan). `tests/test_v7_engines.py` was left out of the local run, as for 7.2: it expects an
+- Tests: 9,566 passed and 16 skipped on Windows with Python 3.14 and pytest 8.4.2 on 2026-11-29 and 30 (9,340 in the main
+  run and 226 for the skill scan). `tests/test_v7_engines.py` was left out of the local run, as for 7.2: it expects an
   empty tools folder and this machine has Bandit installed. One earlier run on the same code, made while three review
   agents were using the machine, had 13 failures that did not repeat in the clean run; they were not looked at one by
-  one, and the timing tests are the likely cause. The CI run on the release commit is the reference: see the Actions tab.
+  one, and the timing tests are the likely cause. The CI run on the release commit is the reference: see the Actions tab. The first CI run of this
+  branch passed on Linux and Windows with Python 3.10, 3.12 and 3.13 except for one test: the file list in MANIFEST.txt
+  was out of date, which is fixed.
 - Command guard, round 8 (on the 7.2.0 code): three high root causes, fixed (V73-01 to V73-03).
 - Command guard, round 9 (on the 7.3 changes): 787 guard decisions compared between the old and the new guard, 17 checks
   with real git or NTFS, 266 everyday commands. No high finding and no case where the new guard allows what the old one
   stopped. Seven medium findings, all ways round the new 7.3 rules plus one false refusal, all fixed with tests
   (V73-R9-1 to V73-R9-8). The fixes of round 9 have not had a review round of their own.
-- Skill scan: the first review found two high and six medium problems (a cap that could hide a high finding, files that
-  were never read while the result said PASS, a crash, a slow parser, missed shell and text forms, false alarms). All were
-  fixed with tests before release (V73-SK1 to V73-SK3). A second review was run on the fixes; anything it left open is in
-  FINDINGS.json. The skill scan is marked preview.
+- Skill scan: two review rounds. The first found two high and six medium problems (a cap that could hide a high finding,
+  files that were never read while the result said PASS, a crash, a slow parser, missed shell and text forms, false
+  alarms). The second, on the fixed code, again found two high and six medium (a byte order mark that hid a script, a
+  hook command hidden by JSON escapes, limits that cut silently). All are fixed with tests (V73-SK1 to V73-SK4), and no
+  first-round problem came back. The fixes of the second round have not been reviewed (V73-O3). This is why the skill
+  scan is marked preview.
 - Tools: Bandit and gitleaks on the changed files (one real result: bidirectional control characters had been written
   into a source file as characters, now written as escapes); the project's own gate on the repository in ci mode.
 - These reviews were done by separate AI reviewers with their own test scripts. It is not a third-party audit.
@@ -115,7 +119,7 @@ edits `.mcp.json`, adds a git remote or runs `git clean -fdx`.
 - The metadata rule sees the address and its names, not a host name that merely resolves to it.
 - Rolling back to 7.2 with the canary on: the 7.2 guard does not know the new policy key, reads the policy as invalid
   and behaves like a managed install (it refuses instead of asking). Run `canary off` before a roll back.
-- Every other open item of 7.2 is still open. FINDINGS.json lists 36 open entries: 4 high, 8 medium, 24 low.
+- Every other open item of 7.2 is still open. FINDINGS.json lists 37 open entries: 4 high, 9 medium, 24 low.
 
 The command guard is a tripwire for an attended developer and for a task left running. It is not a sandbox, and no part
 of this release has had a third-party audit. Use a container or a separate user account when the code an agent runs is

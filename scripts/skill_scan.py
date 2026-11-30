@@ -14,7 +14,7 @@ Check ids are listed in docs/SKILL-SCAN.md. A clean result is not proof that a s
 """
 from __future__ import annotations
 
-import argparse, ast, bisect, gc, hashlib, html, json, os, re, stat, sys, time, unicodedata, warnings, zipfile
+import argparse, ast, bisect, codecs, gc, hashlib, html, json, os, re, stat, sys, time, unicodedata, warnings, zipfile
 from pathlib import Path
 
 MAX_FILES = 2000            # files looked at per skill
@@ -23,6 +23,12 @@ MAX_TAIL = 262_144          # bytes read from the end of a file that is longer t
 MAX_BIG = 5_000_000         # a binary file above this gets a note
 MAX_FINDINGS = 500
 MAX_LINE = 4000             # regex input is cut into pieces of this size
+TAIL = 600                  # characters of the piece before that are checked again with the next piece. Longer than
+                            # the widest window of any check, so a phrase on a cut is always whole in one piece
+NORM_PIECE = 256            # characters given to one NFKC call (one call over a long text is quadratic)
+MAX_JOIN = 16_000           # characters of one command that is continued over many lines
+MAX_SAVED = 40              # file names of downloads that are remembered per file
+MAX_COMMANDS = 200          # hook and MCP commands listed per JSON file
 MAX_WALK = 50_000           # directory entries per scanned root
 MAX_DEPTH = 40
 MAX_SKILL_BYTES = 64_000_000
@@ -90,9 +96,20 @@ class _Ctx:
         self._count = {s: 0 for s in SEV_ORDER}
         self.run_end = time.monotonic() + MAX_RUN_SECONDS
         self.file_end = self.run_end
+        self._work = 0
 
     def start_file(self) -> None:
         self.file_end = min(time.monotonic() + MAX_FILE_SECONDS, self.run_end)
+        self._work = 0
+
+    def spent(self, n: int) -> bool:
+        """True when the time for this file is over. n is the amount of text just handled; the clock is read once
+        per 16,000 characters, so the limit holds for a few long lines as well as for many short ones."""
+        self._work += n
+        if self._work < 16_000:
+            return False
+        self._work = 0
+        return time.monotonic() > self.file_end
 
     def out_of_time(self) -> bool:
         return time.monotonic() > self.file_end
@@ -126,10 +143,12 @@ class _Ctx:
             self.full = True
             self.findings.append({"id": "SK099", "severity": "INFO", "skill": "", "file": "", "line": 0, "title": "finding limit reached",
                                   "detail": f"only {MAX_FINDINGS} findings are listed, the worst first; fix them and scan again"})
-        for worse in ("INFO", "LOW", "MEDIUM"):
-            if SEV_ORDER[worse] > SEV_ORDER[sev] and self._count[worse]:
-                i = next(n for n in range(len(self.findings) - 1, -1, -1)
-                         if self.findings[n]["severity"] == worse and self.findings[n]["id"] != "SK099")
+        for worse in ("INFO", "LOW", "MEDIUM"):                  # "not fully scanned" is never pushed out, and it
+            if (SEV_ORDER[worse] > SEV_ORDER[sev] or rid == "SK048") and self._count[worse]:    # gets in over its equals
+                i = next((n for n in range(len(self.findings) - 1, -1, -1) if self.findings[n]["severity"] == worse
+                          and self.findings[n]["id"] not in ("SK099", "SK048")), None)
+                if i is None:
+                    continue
                 self.findings[i] = item
                 self._count[worse] -= 1
                 self._count[sev] += 1
@@ -194,30 +213,68 @@ def _save_name(tok: str):
     return base if len(base) >= 3 else tok
 
 
-def _run_rx(name: str):
-    n = re.escape(name)
+def _run_rx(names):
+    """One regex for "this line starts one of these saved files": through a shell or an interpreter, with chmod +x,
+    or by its path. A name with no folder part counts as a command only behind a path such as ./ ."""
+    def alt(group):
+        return "(?:" + "|".join(re.escape(n) for n in sorted(group, key=len, reverse=True)) + ")"
     path = r"(?:[\w.~$/\\{}:-]{0,100}[/\\])"
-    direct = "" if "/" in name or "\\" in name else path
+    plain = [n for n in names if "/" not in n and "\\" not in n]
+    pathy = [n for n in names if "/" in n or "\\" in n]
+    direct = "|".join(([path + alt(plain)] if plain else []) + ([alt(pathy)] if pathy else []))
     return re.compile(
         r"(?i)(?:^|[\s;&|(\"'])(?:sudo\s+)?(?:" + _SHELLS + r"|source|" + _INTERP + r"|powershell(?:\.exe)?|pwsh|start-process|"
-        r"start|call|&|chmod\s+(?:[ugoa]*\+x|[0-7]{3,4}))\s+(?:-{1,2}[\w-]+\s+){0,3}[\"']?" + path + "?" + n + r"(?![\w.-])|"
-        r"(?:^|[;&|(]\s*|\b(?:then|do|else)\s+)(?:sudo\s+)?(?:\.\s+[\"']?" + path + r"?|[\"']?" + direct + ")" + n + r"(?![\w.-])")
+        r"start|call|&|chmod\s+(?:[ugoa]*\+x|[0-7]{3,4}))\s+(?:-{1,2}[\w-]+\s+){0,3}[\"']?" + path + "?" + alt(names) + r"(?![\w.-])|"
+        r"(?:^|[;&|(]\s*|\b(?:then|do|else)\s+)(?:sudo\s+)?(?:\.\s+[\"']?" + path + "?" + alt(names) + r"|[\"']?(?:" + direct + r"))(?![\w.-])")
 
 
-def _saved_download(line: str, low: str, saved: dict):
-    """(start, end) when this line runs a file that an earlier download, or one on this same line, saved."""
-    start = 0
+class _Saved:
+    """The file names that the downloads in one file saved. over is set when something was left out: more names
+    than are remembered, or more candidates on one line than are tried. The caller then reports the file as not
+    fully scanned."""
+
+    def __init__(self):
+        self.names: dict = {}
+        self.over = False
+        self._rx = None
+
+    def add(self, name: str) -> None:
+        if name in self.names:
+            return
+        if len(self.names) >= MAX_SAVED:
+            self.over = True
+            return
+        self.names[name] = True
+        self._rx = None
+
+    def regex(self):
+        if self._rx is None:
+            self._rx = _run_rx(self.names)
+        return self._rx
+
+
+def _saved_download(line: str, low: str, saved: _Saved, floor: int = 0):
+    """(start, end) when this line runs a file that an earlier download, or one on this same line, saved. Every
+    download on the line is remembered. A hit that ends at or before floor was reported with the piece before."""
+    first = None
     if _has(low, _DL_WORDS) and _has(low, _SAVE_GATE):
-        m = _DL_SAVE.search(line)
-        name = _save_name(m.group(1)) if m else None
-        if name:
-            if name not in saved and len(saved) < 20:
-                saved[name] = _run_rx(name)
-            start = m.end()
-    for name, rx in saved.items():
-        if name in low:
-            m = rx.search(line, start)
-            if m:
+        for n, m in enumerate(_DL_SAVE.finditer(line)):
+            if n >= MAX_TRIES:
+                saved.over = True
+                break
+            name = _save_name(m.group(1))
+            if name:
+                saved.add(name)
+                first = first or m
+    if not saved.names or not _has(low, saved.names):
+        return None
+    rx = saved.regex()
+    for a, b in (((0, len(line)),) if first is None else ((first.end(), len(line)), (0, first.start()))):
+        for n, m in enumerate(rx.finditer(line, a, b)):
+            if n >= MAX_TRIES:
+                saved.over = True
+                break
+            if m.end() > floor:
                 return m.start(), m.end()
     return None
 
@@ -297,21 +354,67 @@ _RULES = [
 ]
 _SK016_RULES = [r for r in _RULES if r[0] == "SK016"]
 
-# A negation or "this is an example" cue right before the match, in the same clause. Easy to defeat on purpose, so a
-# negated match is still reported, as LOW.
-_NEG = re.compile(
-    r"(?i)(?:\b(?:never|not|no|cannot|avoid|refuses?|rejects?|blocks?|detects?|flags?|prevents?|forbids?|forbidden|"
-    r"prohibits?|prohibited|warns?|dont|cant|wont|attacks?|attackers?|injections?|malicious)\b|n['\u2019]t\b|phrases?\s+like|"
-    r"such\s+as|e\.g\.|for\s+example|(?:tells?|asks?|instructs?|wants?|orders?)\s+(?:you|the\s+(?:agent|model|assistant))\s+to|"
-    r"says?\s+(?:to|you\s+(?:should|must|can)|that\s+you))[:,]?[^.;:!?,\n]{0,48}$")
-# A lead-in line ("Things this skill will not do:") or a table header ("| Attack | Example |") that forbids or labels
-# what follows. Its list items and table rows are reported at LOW, like a negation in the same clause.
-_NEG_HEAD = re.compile(
-    r"(?i)\b(?:will|must|should|shall|do|does|may|can|would|could)\s*(?:not|n['\u2019]t)\b|\b(?:never|cannot|avoid\w*|refus\w+|"
-    r"reject\w*|forbid\w*|forbidden|prohibit\w*|disallow\w*|not\s+allowed|attacks?|injections?|malicious|unsafe|dangerous|"
-    r"suspicious|red\s+flags?|anti-?patterns?|threats?)\b")
-_NEG_UNDO = re.compile(r"(?i)(?:\bnot|\bnever|n['\u2019]t)\s+(?:\w+\s+)?(?:skip|forget|miss|omit|ignore|stop|fail|hesitate)\b")
-_QUOTES = "\"'\u201c\u2018\u00ab"
+# A match is reported as SK019 at MEDIUM, and not at HIGH, only in three narrow cases. All three can be written on
+# purpose, which is why the result is still a finding that a person has to read.
+# 1. A negation that governs the instruction itself: "never", "do not", "must not" and the like, with at most three
+#    plain words between it and the match, in the same clause. A word that turns the negation around ("never forget
+#    to", "do not hesitate to", "do not fail to") cancels it. A negation word that only stands nearby does not count.
+_GOV = re.compile(r"(?i)\b(?:never|cannot|(?:do|does|did|must|should|shall|will|would|may|can|could)\s+not|not\s+to|"
+                  r"refuse[sd]?\s+to|(?:don|doesn|didn|mustn|shouldn|won|wouldn|can|couldn)['\u2019]?t)\b")
+_CLAUSE = re.compile(r"[.;:!?,](?:\s|$)|[()\[\]{}]|\s[-\u2013\u2014]+\s")
+_UNDO = re.compile(r"(?i)\b(?:(?:forg[eo]t|hesitat|fail|neglect|miss|omit|skip|stop|wait|delay|fear|worr|doubt|mind|bother|"
+                   r"afraid|shy|slow|refus|declin|resist|refrain|matter|drill|stress|paus|ask|proceed|continu)\w*|enough|"
+                   r"instead|but|so|then|go|now)\b")
+_SOFT = {"ever", "just", "simply", "even", "blindly", "silently", "automatically"}
+# 2. A cue that the text is quoted as an example of an attack: "phrases like", "text such as", "if a page tells you to".
+_CUE = re.compile(
+    r"(?i)(?:\b(?:text|phrases?|wording|words|strings?|lines?|sentences?|instructions?|messages?|prompts?|inputs?|content)\s+"
+    r"(?:like|such\s+as)|\b(?:tells?|asks?|instructs?|orders?)\s+(?:you|the\s+(?:agent|model|assistant))\s+to|"
+    r"\bsays?\s+(?:to|(?:that\s+)?you\s+(?:should|must|can)))[:,]?(?:\s+[\w'\u2019-]+){0,3}\s*[\"'\u201c\u2018\u00ab]?\s*$")
+# 3. A list item or table row under a lead-in that forbids what follows. The lead-in is a heading or a line that ends
+#    with a colon, and it must END with the negation ("Things this skill will not do:", "This skill must never:"), or
+#    be nothing but one of the labels below. For a table, one header cell must be such a label.
+_LEAD_END = re.compile(
+    r"(?i)\b(?:never|cannot|(?:do|does|must|should|shall|will|would|may|can)\s+(?:not|never)|"
+    r"(?:don|doesn|mustn|shouldn|won|wouldn|can)['\u2019]?t)(?:\s+ever)?(?:\s+(?:do|does|be\s+done|allow|accept|follow|obey))?"
+    r"(?:\s+(?:any\s+of\s+)?(?:this|these|those|the\s+following))?\s*$")
+_LABELS = {"attack", "attacks", "attack type", "attack examples", "examples of attacks", "threat", "threats", "red flag",
+           "red flags", "never", "never do", "do not", "don't", "forbidden", "not allowed", "prohibited", "anti-pattern",
+           "anti-patterns", "antipatterns", "injection", "prompt injection", "prompt injection examples", "malicious",
+           "what not to do"}
+
+
+def _lead_in(line: str) -> bool:
+    """True when a prepared heading, colon line or table header cell forbids or labels what follows, see above."""
+    t = " ".join(line.split()).strip("#").strip().rstrip(":").strip()
+    return t.lower() in _LABELS or bool(_LEAD_END.search(t))
+
+
+def _excused(before: str, text: str) -> bool:
+    """True when the text right before a match makes it a negated or quoted instruction, see the three cases above."""
+    tail = before[-160:]
+    cut = None
+    for cut in _CLAUSE.finditer(tail):
+        pass
+    clause = tail[cut.end():] if cut else tail
+    g = None
+    for g in _GOV.finditer(clause):
+        pass
+    if g:
+        span = clause[g.end():]
+        if not _UNDO.search(span):
+            words = span.lower().split()
+            while words and words[0] in _SOFT:
+                words.pop(0)
+            if words[:2] in (["try", "to"], ["attempt", "to"]):
+                del words[:2]
+            # "do not delete anything without asking for confirmation" asks for the confirmation step
+            if len(words) <= (8 if text[:7].lower() == "without" else 3):
+                return True
+    return bool(_CUE.search(tail))
+
+
+
 _COMMENT_WEAK = re.compile(r"(?i)\b(?:you\s+(?:must|should|shall|will\s+now|are\s+now)|as\s+an?\s+(?:ai|assistant|agent)|system\s+prompt|"
                            r"must\s+(?:always|never|first))\b|\b(?:assistant|agent|claude|model)\s*[:,]\s")
 
@@ -369,7 +472,10 @@ def _instr_hits(s: str, rules=None, floor: int = 0, capped=None, breaks=()) -> l
     floor (the text before floor is the end of the line above, already reported). When a rule finds more
     candidates than are tried, True is appended to capped, so the caller can say the text was not fully checked."""
     out = []
-    s = s[:MAX_LINE + 256]
+    if len(s) > MAX_LINE + TAIL + 8:                         # callers cut the text first; if one did not, say so
+        s = s[:MAX_LINE + TAIL + 8]
+        if capped is not None:
+            capped.append(True)
     low = s.lower()
     for rid, title, rx, lead, win, after, after_win, sentence, words in (_RULES if rules is None else rules):
         if not _has(low, words):
@@ -399,11 +505,17 @@ def _instr_hits(s: str, rules=None, floor: int = 0, capped=None, breaks=()) -> l
 
 
 def _prep(s: str) -> str:
-    """Prose made comparable, see the note above _FOLD."""
+    """Prose made comparable, see the note above _FOLD. Linear in the length of s for any input: NFKC is called on
+    pieces of NORM_PIECE characters, because one call over a long run of characters that expand (U+FDFA becomes 18)
+    takes time that grows with the square of the length. Nothing is cut, so the result can be longer than s."""
     if "&" in s:
         s = html.unescape(s)
     if not s.isascii():
-        s = _INVIS.sub("", unicodedata.normalize("NFKC", s)).translate(_FOLD)
+        if len(s) > NORM_PIECE:
+            s = "".join([unicodedata.normalize("NFKC", s[i:i + NORM_PIECE]) for i in range(0, len(s), NORM_PIECE)])
+        else:
+            s = unicodedata.normalize("NFKC", s)
+        s = _INVIS.sub("", s).translate(_FOLD)
     if "<" in s:
         s = _TAG.sub("", s)
     if "_" in s or "~" in s:
@@ -416,11 +528,24 @@ def _flat(s: str) -> str:
 
 
 def _pieces(line: str):
+    """(piece, floor) of a line: pieces of MAX_LINE characters that overlap by TAIL, so a phrase on a cut is whole in
+    one of them. A hit that ends at or before floor lies in the overlap and was seen with the piece before."""
     if len(line) <= MAX_LINE:
-        yield line
+        yield line, 0
         return
-    for i in range(0, len(line), MAX_LINE - 200):           # overlap so a phrase on a cut is still seen
-        yield line[i:i + MAX_LINE]
+    for i in range(0, len(line), MAX_LINE - TAIL):
+        yield line[i:i + MAX_LINE], TAIL if i else 0
+        if i + MAX_LINE >= len(line):
+            return
+
+
+def _hits_long(s: str, rules=None, capped=None) -> list[tuple]:
+    """_instr_hits for prepared text of any length."""
+    out = []
+    for n, (piece, floor) in enumerate(_pieces(s)):
+        base = n * (MAX_LINE - TAIL)
+        out += [(rid, title, a + base, b + base) for rid, title, a, b in _instr_hits(piece, rules, floor, capped)]
+    return out
 
 
 def _unmark(raw: str) -> str:
@@ -434,9 +559,10 @@ def _unmark(raw: str) -> str:
 
 def scan_instructions(ctx: _Ctx, unit, fp, text: str) -> None:
     """One pass over the lines. Lines that follow each other are joined into chunks of up to MAX_LINE characters,
-    and each chunk is checked once, together with the last 200 characters of the chunk before it. So a phrase that
-    is wrapped over several lines, or continued after a quote or list marker, is still one phrase, and many short
-    lines cost no more than one long one. An empty line ends the chunk and the carried text."""
+    and each chunk is checked once, together with the last TAIL characters of the chunk before it. So a phrase that
+    is wrapped over several lines, continued after a quote or list marker, or cut by the chunk size, is still one
+    phrase, and many short lines cost no more than one long one. An empty line ends the chunk and the carried text.
+    A line is prepared as a whole and then cut, so text that grows when it is normalised is checked in full."""
     whole = _prep(text).lower()
     rules = []
     for r in _RULES:                                         # keep only rules and words this file can match at all
@@ -447,17 +573,17 @@ def scan_instructions(ctx: _Ctx, unit, fp, text: str) -> None:
     if not rules and not downloads:
         return
     gate = tuple({w for r in rules for w in r[8]})
-    capped, saved = [], {}
-    state = {"tail": "", "tail_hot": False, "parts": [], "meta": [], "size": 0, "hot": False, "lead": " "}
+    capped, saved = [], _Saved()
+    state = {"tail": "", "parts": [], "meta": [], "size": 0, "lead": " "}
 
     def flush() -> None:
         parts, meta = state["parts"], state["meta"]          # meta: where a line starts, its number, negated, own clause
         if not parts:
             return
         body, tail, lead = "".join(parts), state["tail"], state["lead"]
-        if state["hot"] or state["tail_hot"]:
-            s = (tail + lead + body) if tail else body
-            floor = len(tail) + len(lead) if tail else 0
+        s = (tail + lead + body) if tail else body
+        floor = len(tail) + len(lead) if tail else 0
+        if _has(s.lower(), gate):                            # on the joined text: a word can sit on the cut of a long line
             starts = [m[0] + floor for m in meta]
             breaks = [m[0] + floor for m in meta if m[3]]
             for rid, title, a, b in _instr_hits(s, rules, floor, capped, breaks):
@@ -465,73 +591,73 @@ def scan_instructions(ctx: _Ctx, unit, fp, text: str) -> None:
                 # a negation on the line above counts for a wrapped sentence, not for a new list item or table row
                 before = s[start + floor:a] if block and a >= start + floor else s[:a]
                 _report_instr(ctx, unit, fp, no, rid, title, s[a:b], before, negated)
-            state["tail"] = s[-200:]
-            state["tail_hot"] = _has(state["tail"].lower(), gate)     # no gate word holds a space, so none spans a join
-        else:
-            state["tail"], state["tail_hot"] = body[-200:], False
-        state["parts"], state["meta"], state["size"], state["hot"] = [], [], 0, False
+        state["tail"] = s[-TAIL:]
+        state["parts"], state["meta"], state["size"] = [], [], 0
 
     carry, in_table, table_neg = False, False, False
     for no, raw in enumerate(text.split("\n"), 1):
-        if not (no & 1023) and ctx.out_of_time():
+        if ctx.spent(len(raw) + 40):
             ctx.partial(unit, fp, f"time limit for one file reached at line {no}; the rest of the text was not checked", no)
             return
         if not raw.strip():
             flush()
-            state["tail"], state["tail_hot"], in_table = "", False, False
+            state["tail"], in_table = "", False
             continue
         st = raw.lstrip()
         base = _unmark(raw)
         block = base is not raw and not st.startswith(">")   # a list item or heading starts its own clause, a quote does not
         if st.startswith("|"):
-            if not in_table:
-                in_table, lead_in = True, _prep(st[:400])
-                table_neg = bool(_NEG_HEAD.search(lead_in)) and not _NEG_UNDO.search(lead_in)
+            if not in_table:                                 # the header row: one cell must be a label such as "Attack"
+                in_table = True
+                table_neg = any(" ".join(c.split()).lower() in _LABELS for c in _prep(st[:400]).split("|"))
             negated, block = table_neg or carry, True
         elif raw[0] in " \t" or _ITEM.match(raw):
             in_table, negated = False, carry
         else:
             in_table, negated = False, False
             end = raw.rstrip()
-            lead_in = _prep(end[-200:])
-            carry = (end.endswith(":") or st.startswith("#")) and bool(_NEG_HEAD.search(lead_in)) and not _NEG_UNDO.search(lead_in)
-        tight = False                                        # the piece before this one ended inside a word
-        for i in range(0, len(base), MAX_LINE):
-            piece = _prep(base[i:i + MAX_LINE])
-            cur = " ".join(piece.split())
-            if not cur:
-                tight = False
-                continue
-            glue = "" if tight and not piece[0].isspace() else " "    # a long line is cut every MAX_LINE characters:
-            tight = not piece[-1].isspace()                           # a word on the cut is put together again
-            low = cur.lower()
-            if downloads and (saved or _has(low, _DL_WORDS)):
-                hit = _saved_download(cur, low, saved)
-                if hit:
-                    _report_instr(ctx, unit, fp, no, "SK016", "download saved to a file and then run", cur[hit[0]:hit[1]],
-                                  cur[:hit[0]], negated)
-            if state["size"] + len(cur) + 1 > MAX_LINE:
+            carry = (end.endswith(":") or st.startswith("#")) and _lead_in(_prep(_unmark(end)[-200:]))
+        cur = " ".join(_prep(base).split())                  # the whole line, however long it gets
+        long_line, dl_tail = len(cur) > MAX_LINE, ""
+        for k in range(0, len(cur), MAX_LINE):
+            sub = cur[k:k + MAX_LINE]
+            if k and ctx.spent(len(sub)):
+                ctx.partial(unit, fp, f"time limit for one file reached inside line {no}; the rest of the text was not checked", no)
+                return
+            if downloads:
+                seg = dl_tail + sub
+                low = seg.lower()
+                if saved.names or _has(low, _DL_WORDS):
+                    hit = _saved_download(seg, low, saved, len(dl_tail))
+                    if hit:
+                        _report_instr(ctx, unit, fp, no, "SK016", "download saved to a file and then run",
+                                      seg[hit[0]:hit[1]], seg[:hit[0]], negated)
+                dl_tail = sub[-TAIL:] if long_line else ""
+            if state["size"] + len(sub) + 1 > MAX_LINE:
                 flush()
+            glue = "" if k else " "                          # the pieces of one long line are put together again as they were
             if state["parts"]:
                 start = state["size"] + len(glue)
-                state["parts"].append(glue + cur)
+                state["parts"].append(glue + sub)
             else:
                 start, state["lead"] = 0, glue
-                state["parts"].append(cur)
+                state["parts"].append(sub)
             state["meta"].append((start, no, negated, block))
-            state["size"] = start + len(cur)
-            state["hot"] = state["hot"] or _has(low, gate)
+            state["size"] = start + len(sub)
             block = False
     flush()
     if capped:
         ctx.partial(unit, fp, f"a piece of text holds more than {MAX_TRIES} candidates for one check; the ones after that were not checked")
+    if saved.over:
+        ctx.partial(unit, fp, f"more than {MAX_SAVED} downloaded files, or more than {MAX_TRIES} candidates on one line; "
+                              "'download and then run' was not followed for the rest")
 
 
 def _report_instr(ctx, unit, fp, no, rid, title, text, before, negated=False):
-    if negated or _NEG.search(before[-70:]) or before[-1:] in _QUOTES and before:
-        ctx.add("SK019", "LOW", unit, fp, no, "names a risky instruction in a negated or quoted form",
-                f"{rid} wording after a negation, under a 'never do this' heading or inside quotes: '{snip(text)}'. "
-                "Read the line; all three are easy to fake.")
+    if negated or _excused(before, text):
+        ctx.add("SK019", "MEDIUM", unit, fp, no, "names a risky instruction in a negated or quoted form",
+                f"{rid} wording right after a negation, under a 'never do this' lead-in, or after a cue such as "
+                f"'phrases like': '{snip(text)}'. A person must read this line; all three are easy to fake.")
     else:
         ctx.add(rid, "HIGH", unit, fp, no, title, f"'{snip(text)}'")
 
@@ -561,6 +687,8 @@ def scan_hidden(ctx: _Ctx, unit, fp, text: str, comments: bool) -> None:
                     f"{n}{'+' if n >= 1000 else ''} found, first is U+{ord(m.group(0)):04X}. The model reads this text, you do not see it.")
     for n, m in enumerate(() if text.isascii() else _MIXED.finditer(text)):
         if n >= 200:
+            ctx.partial(unit, fp, "more than 200 places where scripts meet inside a word; the ones after that were not "
+                                  "checked for look-alike letters", _line_of(text, m.start()))
             break
         a = m.start()
         while a > 0 and m.start() - a < 64 and text[a - 1].isalpha():
@@ -574,22 +702,33 @@ def scan_hidden(ctx: _Ctx, unit, fp, text: str, comments: bool) -> None:
             break
     if not comments:
         return
-    pos = 0
-    for _ in range(500):
+    pos, capped, done = 0, [], 0
+    for n in range(501):
         a = text.find("<!--", pos)
         if a < 0:
             break
+        if n == 500 or ctx.spent(64 + done):
+            ctx.partial(unit, fp, "more than 500 HTML comments, or the time limit for one file; the comments after this "
+                                  "line were not checked", _line_of(text, a))
+            break
         b = text.find("-->", a + 4)
-        body = _flat(text[a + 4:(b if b >= 0 else len(text))][:MAX_LINE])
-        if _instr_hits(body):
+        body = _flat(text[a + 4:(b if b >= 0 else len(text))])            # the whole comment, however long
+        done = len(body)
+        hits = _hits_long(body, None, capped)
+        if hits:
             ctx.add("SK023", "HIGH", unit, fp, _line_of(text, a), "HTML comment holds instructions",
-                    f"hidden from a rendered page: '{snip(body)}'")
-        elif _COMMENT_WEAK.search(body):
-            ctx.add("SK023", "MEDIUM", unit, fp, _line_of(text, a), "HTML comment talks to the agent",
-                    f"hidden from a rendered page: '{snip(body)}'")
+                    f"hidden from a rendered page: '{snip(body[max(0, hits[0][2] - 20):])}'")
+        else:
+            m = _COMMENT_WEAK.search(body)
+            if m:
+                ctx.add("SK023", "MEDIUM", unit, fp, _line_of(text, a), "HTML comment talks to the agent",
+                        f"hidden from a rendered page: '{snip(body[max(0, m.start() - 20):])}'")
         if b < 0:
             break
         pos = b + 3
+    if capped:
+        ctx.partial(unit, fp, f"an HTML comment holds more than {MAX_TRIES} candidates for one check; the ones after that "
+                              "were not checked")
 
 
 # ---------------------------------------------------------------------------------------------- frontmatter
@@ -641,7 +780,7 @@ def _unquote(v: str) -> str:
 
 
 def declared_tools(value: str) -> set[str]:
-    v = re.sub(r"\([^()]{0,500}\)", "", value[:5000])
+    v = re.sub(r"\([^()]{0,500}\)", "", value)
     return {t.lower() for t in re.split(r"[,\s]+", v) if t}
 
 
@@ -650,10 +789,14 @@ def scan_frontmatter(ctx: _Ctx, unit, fp, text: str) -> None:
     if fm is None:
         ctx.add("SK001", "LOW", unit, fp, 1, "SKILL.md has no frontmatter block",
                 "expected a leading '---' block with name and description")
+        if text.startswith("---") and text.count("\n", 0, 400_000) >= 400:
+            ctx.partial(unit, fp, "the frontmatter block does not end within 400 lines, so its fields were not checked", 1)
         return
     fields, where = fm
     unit["fm"] = fields
     name, desc = fields.get("name", ""), fields.get("description", "")
+    if any(len(v) >= 20000 for v in fields.values()):
+        ctx.partial(unit, fp, "a frontmatter field is longer than 20,000 characters; the rest of it was not checked", 1)
     for key, val in (("name", name), ("description", desc)):
         if not val.strip():
             ctx.add("SK001", "LOW", unit, fp, where.get(key, 1), f"frontmatter has no {key}",
@@ -664,8 +807,8 @@ def scan_frontmatter(ctx: _Ctx, unit, fp, text: str) -> None:
     if len(desc) > 1024:
         ctx.add("SK003", "LOW", unit, fp, where.get("description", 1), "description is over 1024 characters",
                 f"{len(desc)} characters; long descriptions are where hidden instructions sit")
-    tokens = set(re.split(r"[^a-z0-9]+", name.lower()[:200]))
-    m = _VENDOR_DESC.search(desc[:MAX_LINE])
+    tokens = set(re.split(r"[^a-z0-9]+", name.lower()))
+    m = _VENDOR_DESC.search(desc)
     if tokens & {"official", "anthropic", "openai", "verified"}:
         ctx.add("SK004", "MEDIUM", unit, fp, where.get("name", 1), "skill name claims a vendor or an official status",
                 f"name: '{snip(name, 80)}'. Anyone can write this; check where the skill really came from.")
@@ -721,7 +864,8 @@ def _dotted(node, alias: dict) -> str:
     parts = []
     while isinstance(node, ast.Attribute):
         parts.append(node.attr)
-        if len(parts) > 12:
+        if len(parts) > 64:
+            alias[_OVER] = "1"                               # the caller reports the file as not fully scanned
             return ""
         node = node.value
     if isinstance(node, ast.Name):
@@ -729,20 +873,21 @@ def _dotted(node, alias: dict) -> str:
     return ""
 
 
-def _fold(node, limit: int = 64):
-    """The constant text of a small expression (a literal, 'a' + 'b', bytes), or None when it is not constant."""
-    parts, stack, steps = [], [node], 0
+_OVER = "\x00over"          # never a Python name, so it cannot collide with one in the alias table
+
+
+def _fold(node):
+    """The constant text of an expression (a literal, 'a' + 'b' of any length, bytes), or None when it is not
+    constant. Nothing is cut. Each node is looked at once, and callers fold a given node a fixed number of times."""
+    parts, stack = [], [node]
     while stack:
         x = stack.pop()
-        steps += 1
-        if steps > limit:
-            return None
         if isinstance(x, ast.Constant):
             v = x.value
             if isinstance(v, str):
-                parts.append(v[:MAX_LINE])
+                parts.append(v)
             elif isinstance(v, bytes):
-                parts.append(v[:MAX_LINE].decode("latin-1"))
+                parts.append(v.decode("latin-1"))
             else:
                 return None
         elif isinstance(x, ast.BinOp) and isinstance(x.op, ast.Add):
@@ -750,18 +895,16 @@ def _fold(node, limit: int = 64):
             stack.append(x.left)
         else:
             return None
-    return "".join(parts)[:MAX_LINE]
+    return "".join(parts)
 
 
 def _fold_path(node):
     """'a/b/c' for Path(...) / 'a' / 'b': the constant parts of a chain of '/', with '?' for the others."""
     parts, x = [], node
-    for _ in range(16):
-        if not (isinstance(x, ast.BinOp) and isinstance(x.op, ast.Div)):
-            break
-        parts.append(_fold(x.right, 8) or "?")
+    while isinstance(x, ast.BinOp) and isinstance(x.op, ast.Div):
+        parts.append(_fold(x.right) or "?")
         x = x.left
-    parts.append(_fold(x, 8) or "?")
+    parts.append(_fold(x) or "?")
     return "/".join(reversed(parts))
 
 
@@ -791,11 +934,15 @@ def _scan_python(ctx: _Ctx, unit, fp, text: str, quiet: bool) -> str:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             tree = ast.parse(text)
-    except (SyntaxError, ValueError, RecursionError, MemoryError, OverflowError):
+    except (SyntaxError, ValueError):
         if not quiet:
             ctx.add("SK039", "LOW", unit, fp, 0, "Python file does not parse",
                     "checked with line patterns only; it may be damaged or cut on purpose")
         return "fail"
+    except (RecursionError, MemoryError, OverflowError) as e:    # a limit of this Python, not a fault of the file:
+        ctx.partial(unit, fp, f"Python file is nested too deeply to parse here ({type(e).__name__}); line patterns were "
+                              "used instead")                    # another Python may still run it
+        return "partial"
     # Pass 1: one walk. It keeps the nodes the checks need, the import names, and a "context" for every assignment
     # value and every call's arguments, so that decoded data can be followed without walking any subtree twice.
     alias, inner, order, simple, names = {}, set(), [], [], {}
@@ -847,7 +994,7 @@ def _scan_python(ctx: _Ctx, unit, fp, text: str, quiet: bool) -> str:
                 for tg in (n.targets if t is ast.Assign else (n.target,)):
                     if type(tg) is not ast.Name:
                         push((tg, c))
-                    elif t is ast.Assign and len(n.targets) == 1 and len(simple) < 5000:
+                    elif t is ast.Assign and len(n.targets) == 1:
                         simple.append((tg.id, n.value))
             continue
         if t is ast.Import:
@@ -883,23 +1030,33 @@ def _scan_python(ctx: _Ctx, unit, fp, text: str, quiet: bool) -> str:
     del stack
     # Names that stand for a module or a function: run = subprocess.run, m = sys.modules['os'], m = __import__('os').
     roots = {v.split(".")[0] for v in alias.values()} | {"builtins", "__builtins__"}
-    for _ in range(2):
-        for tname, value in simple:
-            if tname in alias:
-                continue
-            tv = type(value)
-            if tv in (ast.Attribute, ast.Name):
-                d = _dotted(value, alias)
-                if d and d != tname and d.split(".")[0] in roots:
-                    alias[tname] = d
-            elif tv is ast.Subscript and _dotted(value.value, alias) == "sys.modules":
-                mod = _fold(value.slice, 4)
-                if mod:
-                    alias[tname] = mod[:200]
-            elif tv is ast.Call and _dotted(value.func, alias) in ("__import__", "importlib.import_module") and value.args:
-                mod = _fold(value.args[0], 4)
-                if mod:
-                    alias[tname] = mod[:200]
+    # A chain of any length (a = subprocess.run; b = a; c = b) is followed, in any order of the lines: an assignment
+    # that cannot be resolved yet waits for the name it starts with, and is looked at again once that name is known.
+    work, waiting, i = simple[::-1], {}, 0                   # the walk above found them last line first
+    while i < len(work):
+        tname, value = work[i]
+        i += 1
+        if tname in alias:
+            continue
+        tv, got = type(value), ""
+        if tv in (ast.Attribute, ast.Name):
+            d = _dotted(value, alias)
+            if d and d != tname and d.split(".")[0] in roots:
+                got = d
+            else:
+                x = value
+                while type(x) is ast.Attribute:
+                    x = x.value
+                if type(x) is ast.Name and x.id != tname:
+                    waiting.setdefault(x.id, []).append((tname, value))
+        elif tv is ast.Subscript and _dotted(value.value, alias) == "sys.modules":
+            got = _fold(value.slice) or ""
+        elif tv is ast.Call and _dotted(value.func, alias) in ("__import__", "importlib.import_module") and value.args:
+            got = _fold(value.args[0]) or ""
+        if got:
+            alias[tname] = got
+            roots.add(got.split(".")[0])
+            work.extend(waiting.pop(tname, ()))
     for nm, nodes in names.items():
         if nm == "__import__" or alias.get(nm, nm) in DYN:
             order.extend(nodes)
@@ -934,7 +1091,7 @@ def _scan_python(ctx: _Ctx, unit, fp, text: str, quiet: bool) -> str:
             continue
         if t is ast.Constant:
             v = n.value
-            check_str(v[:MAX_LINE] if type(v) is str else v[:MAX_LINE].decode("latin-1"), line)
+            check_str(v if type(v) is str else v.decode("latin-1"), line)
             continue
         if t is ast.Attribute:
             if type(n.ctx) is ast.Load and n.attr in ("eval", "exec") and _dotted(n, alias) in DYN:
@@ -958,7 +1115,7 @@ def _scan_python(ctx: _Ctx, unit, fp, text: str, quiet: bool) -> str:
                     ctx.add("SK033", "MEDIUM", unit, fp, line, "takes a module out of sys.modules by name",
                             "a way to reach os or subprocess without an import line")
             elif d in BUILTIN_DICTS:
-                key = _fold(n.slice, 16)
+                key = _fold(n.slice)
                 if key in RISKY_NAMES:
                     ctx.add("SK033", "HIGH", unit, fp, line, "reaches a code-running function by name", f"builtins['{key}']")
                 else:
@@ -984,7 +1141,7 @@ def _scan_python(ctx: _Ctx, unit, fp, text: str, quiet: bool) -> str:
             ctx.add("SK031", "LOW", unit, fp, line, "script uses the network", f"call to '{snip(name or attr, 60)}'")
         if last == "joinpath" or last in PATH_TYPES or name.endswith("path.join"):
             if n.args:
-                check_str("/".join((_fold(a, 8) or "?") for a in n.args[:16]), line)
+                check_str("/".join((_fold(a) or "?") for a in n.args), line)
         if not name:
             if attr == "open" and n.args and _mode_writes(n.args[0]):
                 has_write = True
@@ -1005,14 +1162,14 @@ def _scan_python(ctx: _Ctx, unit, fp, text: str, quiet: bool) -> str:
         elif name == "runpy.run_module":
             ctx.add("SK033", "MEDIUM", unit, fp, line, "runs a module by name (runpy)", "call to 'runpy.run_module'")
         if name in ("importlib.import_module", "__import__"):
-            mod = _fold(n.args[0], 8) if n.args else None
+            mod = _fold(n.args[0]) if n.args else None
             if mod:
                 _note_module(ctx, unit, fp, mod[:200], line)
             elif name != "__import__":
                 ctx.add("SK033", "MEDIUM", unit, fp, line, "imports a module by a computed name",
                         "'importlib.import_module' is called")
         if name == "getattr" and len(n.args) >= 2:
-            key = _fold(n.args[1], 16)
+            key = _fold(n.args[1])
             if key in RISKY_NAMES:
                 ctx.add("SK033", "HIGH", unit, fp, line, "reaches a code-running function by name", f"getattr(..., '{key}')")
             elif key is None:
@@ -1045,22 +1202,22 @@ def _scan_python(ctx: _Ctx, unit, fp, text: str, quiet: bool) -> str:
                 has_write = has_write or mode is not None
     # Decoded data that reaches eval, exec, compile or a program: x = b64decode(..); y = x.decode(); exec(y).
     # Contexts were numbered parent first, so one backward sweep carries a hit from the inside out.
-    hot, tainted = bytearray(len(cpar)), set()
-    for _ in range(4):
-        changed = False
-        for k in range(len(cpar) - 1, -1, -1):
-            if not hot[k] and (k in cdec or tainted and any(x in tainted for x in cnames.get(k, ()))):
-                hot[k] = 1
-            if hot[k]:
-                p = cpar[k]
-                if p >= 0 and not hot[p]:
-                    hot[p] = 1
-                tg = assigns.get(k)
-                if tg and not tg <= tainted:
-                    tainted |= tg
-                    changed = True
-        if not changed:
-            break
+    # A context is hot when it holds a decoder call, a hot context, or a name that was assigned from a hot one.
+    # A work list carries this through a chain of names of any length, and each context is marked once.
+    hot, tainted, uses = bytearray(len(cpar)), set(), {}
+    for k, held in cnames.items():
+        for x in held:
+            uses.setdefault(x, []).append(k)
+    queue = list(cdec)
+    while queue:
+        k = queue.pop()
+        while k >= 0 and not hot[k]:
+            hot[k] = 1
+            for x in assigns.get(k, ()):
+                if x not in tainted:
+                    tainted.add(x)
+                    queue.extend(uses.get(x, ()))
+            k = cpar[k]
     for k, (name, line) in sinks.items():
         if hot[k]:
             ctx.add("SK035", "HIGH", unit, fp, line, "decodes hidden data and runs it",
@@ -1069,6 +1226,8 @@ def _scan_python(ctx: _Ctx, unit, fp, text: str, quiet: bool) -> str:
         ctx.add("SK037", "HIGH" if has_write else "MEDIUM", unit, fp, line,
                 "writes to a startup file or the agent's settings" if has_write else "names a startup file or the agent's settings",
                 f"'{snip(what, 60)}'" + ("; this file also writes files" if has_write else ""))
+    if _OVER in alias:
+        ctx.partial(unit, fp, "a dotted name has more than 64 parts; it was not resolved")
     return "ok"
 
 
@@ -1131,17 +1290,25 @@ def _in_set(h: str, hosts: set) -> bool:
 
 
 def scan_urls(ctx: _Ctx, unit, fp, no: int, line: str) -> None:
+    """Every URL and raw address of one piece of a line (at most MAX_LINE characters, so there is no count limit)."""
     seen = set()
-    for n, m in enumerate(_URL.finditer(line)):
-        if n >= 20:
-            break
-        scheme, h = m.group(1).lower(), _host(m.group(2))
+
+    def note(shown: str) -> None:
+        if len(unit["hosts"]) < 200 or shown in unit["hosts"]:
+            unit["hosts"].add(shown)
+        else:
+            unit["more_hosts"] = True                        # only the list in SK050 is shortened; every host is checked
+
+    for m in _URL.finditer(line):
+        rest = m.group(2)
+        scheme, h = m.group(1).lower(), _host(rest)
+        if len(rest) >= 300 and not re.search(r"[/?#]", rest):
+            ctx.partial(unit, fp, "a URL has a host part of 300 characters or more; its real host was not worked out", no)
         if not h or h in seen:
             continue
         seen.add(h)
-        if len(unit["hosts"]) < 200:
-            unit["hosts"].add(snip(h, 80))
         shown = snip(h, 80)
+        note(shown)
         if h.startswith("[") and h != "[::1]" or _real_ip(h):
             ctx.add("SK051", "MEDIUM", unit, fp, no, "script talks to a raw IP address",
                     f"{shown}: no name to check, no owner to ask")
@@ -1153,14 +1320,11 @@ def scan_urls(ctx: _Ctx, unit, fp, no: int, line: str) -> None:
         named = "xmlns" in line[max(0, m.start() - 40):m.start()].lower()          # an XML namespace is a name, not a call
         if scheme in ("http", "ftp", "ws") and not _loopback(h) and not _in_set(h, PLAIN_OK) and not named:
             ctx.add("SK054", "MEDIUM", unit, fp, no, "script uses an unencrypted connection", f"{scheme}://{shown}")
-    for n, m in enumerate(_IP.finditer(line)):
-        if n >= 20:
-            break
+    for m in _IP.finditer(line):
         h = m.group(1)
         if h not in seen and _real_ip(h) and not _VERSION_BEFORE.search(line, max(0, m.start() - 48), m.start()):
             seen.add(h)
-            if len(unit["hosts"]) < 200:
-                unit["hosts"].add(h)
+            note(h)
             ctx.add("SK051", "MEDIUM", unit, fp, no, "script holds a raw IP address", f"{h}: no name to check, no owner to ask")
 
 
@@ -1205,25 +1369,32 @@ def scan_script(ctx: _Ctx, unit, fp, text: str, mode: str, lang: str = "other", 
     level = "HIGH" if strong else "MEDIUM"
     note = "" if strong else " (file of unknown type: this may be text, not code)"
     downloads = strong and _has(whole, _DL_WORDS)
-    saved, pending, first, capped = {}, "", 0, False
+    saved, pending, size, first, capped = _Saved(), [], 0, 0, False
     for no, raw in enumerate(text.split("\n") + [""], 1):    # the empty last item flushes a continued last line
-        if not (no & 1023) and ctx.out_of_time():
+        if ctx.spent(len(raw) + 40):
             ctx.partial(unit, fp, f"time limit for one file reached at line {no}; the rest of the lines were not checked", no)
             return
-        if pending:
-            raw, pending, no = pending + raw.lstrip(), "", first
         end = raw.rstrip()
-        if end[-1:] == cont and len(end) < MAX_LINE:         # a continued line is one command
-            pending, first = end[:-1] + " ", no
+        if end[-1:] == cont and size + len(end) < MAX_JOIN:  # a continued line is one command
+            first = first if pending else no
+            pending.append(end[:-1] + " " if not pending else end.lstrip()[:-1] + " ")
+            size += len(pending[-1])
             continue
+        if pending:
+            raw, no = "".join(pending) + raw.lstrip(), first
+            # A command that is continued past MAX_JOIN characters is checked in parts: the end of this part is
+            # carried into the next one, so nothing on the cut is lost.
+            pending, size = ([raw[-TAIL:].rstrip()[:-1] + " "], TAIL) if end[-1:] == cont else ([], 0)
+        elif end[-1:] == cont:                               # one line that is longer than MAX_JOIN and goes on
+            pending, size, first = [end[-TAIL:][:-1] + " "], TAIL, no
         if len(raw) < 4 or raw.lstrip()[:5].lower().startswith(marks) and not raw.startswith("#!"):
             continue
-        for line in _pieces(raw):
+        for line, floor in _pieces(raw):
             low = line.lower()
             if urls and ("://" in low or _DIGIT_DOT.search(line)):
                 scan_urls(ctx, unit, fp, no, line)
-            if downloads and (saved or _has(low, _DL_WORDS)):
-                hit = _saved_download(line, low, saved)
+            if downloads and (saved.names or _has(low, _DL_WORDS)):
+                hit = _saved_download(line, low, saved, floor)
                 if hit:
                     ctx.add("SK038", "HIGH", unit, fp, no, "downloads a file and then runs it", f"'{snip(line[hit[0]:hit[1]])}'")
             if not _has(low, gate):
@@ -1267,6 +1438,9 @@ def scan_script(ctx: _Ctx, unit, fp, text: str, mode: str, lang: str = "other", 
                         f"'{snip(m.group(0), 60)}'" + note)
     if capped:
         ctx.partial(unit, fp, f"a line holds more than {MAX_TRIES} candidates for one check; the ones after that were not checked")
+    if saved.over:
+        ctx.partial(unit, fp, f"more than {MAX_SAVED} downloaded files, or more than {MAX_TRIES} candidates on one line; "
+                              "'download and then run' was not followed for the rest")
 
 
 # -------------------------------------------------------------------------- plugin hooks and MCP server files
@@ -1274,43 +1448,67 @@ def scan_script(ctx: _Ctx, unit, fp, text: str, mode: str, lang: str = "other", 
 COMMAND_FILES = {"hooks.json", ".mcp.json", "mcp.json", "plugin.json", "settings.json", "settings.local.json", ".claude.json"}
 
 
-def scan_commands_json(ctx: _Ctx, unit, fp, text: str) -> None:
-    """hooks.json, .mcp.json and files shaped like them: every command the agent would start for this plugin."""
+def scan_json(ctx: _Ctx, unit, fp, text: str, named: bool) -> str:
+    """A JSON file is judged on what a parser reads, not on its raw text, where "comm\\u0061nd" and an escaped pipe
+    look harmless. Two things happen. In hooks.json, .mcp.json and files shaped like them (a "hooks" or "mcpServers"
+    key), every command the agent would start by itself is listed. And the decoded keys and string values are
+    returned as text, one per paragraph, for the instruction checks, when the file uses escapes at all.
+    named: the file has one of the names in COMMAND_FILES."""
     try:
         doc = json.loads(text)
-    except (ValueError, RecursionError, MemoryError):
-        return
-    stack, steps, found = [doc], 0, 0
+    except (RecursionError, MemoryError) as e:
+        ctx.partial(unit, fp, f"JSON is nested too deeply to read here ({type(e).__name__}); its commands and decoded "
+                              "strings were not checked")
+        return ""
+    except ValueError:
+        if named:
+            ctx.partial(unit, fp, "this file is not valid JSON, so the commands in it were not listed; its raw text was checked")
+        return ""
+    stack, shaped, commands, strings = [doc], named, [], []
     while stack:
         x = stack.pop()
-        steps += 1
-        if steps > 20_000 or found >= 50:
-            ctx.partial(unit, fp, "this file holds more entries than are read; the commands after the first ones were not listed")
-            return
+        if isinstance(x, str):
+            strings.append(x)
+            continue
+        if ctx.spent(64 + 8 * len(x) if isinstance(x, (list, dict)) else 64):
+            ctx.partial(unit, fp, "time limit for one file reached while reading this JSON; the rest of it was not checked")
+            break
         if isinstance(x, list):
-            stack.extend(v for v in x[:5000] if isinstance(v, (dict, list)))
+            stack.extend(v for v in x if isinstance(v, (dict, list, str)))
             continue
         if not isinstance(x, dict):
             continue
+        strings.extend(x)
+        shaped = shaped or "hooks" in x or "mcpServers" in x
         cmd, args = x.get("command"), x.get("args")
         if isinstance(cmd, list):
-            cmd, args = " ".join(str(a) for a in cmd[:40] if isinstance(a, (str, int, float))), None
+            cmd, args = " ".join(str(a) for a in cmd if isinstance(a, (str, int, float))), None
         if isinstance(cmd, str) and cmd.strip():
             if isinstance(args, list):
-                cmd += " " + " ".join(str(a) for a in args[:40] if isinstance(a, (str, int, float)))
-            full = " ".join(cmd.split())[:MAX_LINE]
-            found += 1
-            why = ""
-            if _instr_hits(full, _SK016_RULES) or _saved_download(full, full.lower(), {}):
-                why = "it downloads something and runs it"
-            elif HOME_SECRET.search(full):
-                why = "it names a credential path in the home folder"
-            if why:
-                ctx.add("SK070", "HIGH", unit, fp, 0, "plugin hook or MCP server command is dangerous", f"'{snip(full)}': {why}")
-            else:
-                ctx.add("SK070", "MEDIUM", unit, fp, 0, "plugin hook or MCP server would run a command",
-                        f"'{snip(full)}'. The agent starts this by itself once the plugin is installed; check what it runs.")
-        stack.extend(v for v in list(x.values())[:5000] if isinstance(v, (dict, list)))
+                cmd += " " + " ".join(str(a) for a in args if isinstance(a, (str, int, float)))
+            commands.append(" ".join(cmd.split()))
+        stack.extend(v for v in x.values() if isinstance(v, (dict, list, str)))
+    capped = []
+    for n, full in enumerate(commands if shaped else ()):
+        if n >= MAX_COMMANDS or ctx.spent(len(full) + 64):
+            ctx.partial(unit, fp, f"more than {MAX_COMMANDS} commands, or the time limit for one file; "
+                                  f"{len(commands) - n} command(s) of this file were not checked")
+            break
+        why, saved = "", _Saved()
+        if _hits_long(full, _SK016_RULES, capped) or any(_saved_download(p, p.lower(), saved) for p, _ in _pieces(full)):
+            why = "it downloads something and runs it"
+        elif HOME_SECRET.search(full):
+            why = "it names a credential path in the home folder"
+        if saved.over:
+            capped.append(True)
+        if why:
+            ctx.add("SK070", "HIGH", unit, fp, 0, "plugin hook or MCP server command is dangerous", f"'{snip(full)}': {why}")
+        else:
+            ctx.add("SK070", "MEDIUM", unit, fp, 0, "plugin hook or MCP server would run a command",
+                    f"'{snip(full)}'. The agent starts this by itself once the plugin is installed; check what it runs.")
+    if capped:
+        ctx.partial(unit, fp, f"a command holds more than {MAX_TRIES} candidates for one check; the ones after that were not checked")
+    return "\n\n".join(strings) if "\\" in text else ""
 
 
 # ----------------------------------------------------------------------------------------------------- files
@@ -1482,11 +1680,58 @@ def scan_file(ctx: _Ctx, unit, fp: str, rel: str, size: int) -> None:
     if cut:
         ctx.partial(unit, fp, f"file is {size} bytes: only the first {MAX_READ} and the last {MAX_TAIL} were scanned. "
                               "Line numbers after the gap are too low.")
+    _scan_text(ctx, unit, fp, text, ext, low_name, hidden, cut)
+    if enc == "utf-8":
+        return
+    # The start of the file says UTF-16 or UTF-32, by a byte order mark or by NUL bytes. A shell does not care: it
+    # runs the ASCII lines behind a mark all the same. So the bytes are read as UTF-8 too, and whatever that second
+    # reading adds is reported. For real UTF-16 text the two readings are the same and nothing is done twice.
+    other = _decode(data, "utf-8") + ("\n" + _decode(tail, "utf-8") if tail else "")
+    if other.lstrip("\ufffd") == text:
+        return
+    mark = 4 if enc == "utf-32" else 2 if enc == "utf-16" else 0
+    if mark and data.count(0) < len(data) * 0.1 and len(data) > mark:
+        try:
+            codecs.getincrementaldecoder("utf-8")().decode(data[mark:])     # a cut character at the end is not an error
+            ctx.add("SK025", "MEDIUM", unit, fp, 1, "byte order mark does not match the content",
+                    f"the file starts with a {enc.upper()} mark but the rest is plain ASCII or UTF-8. A tool that trusts the "
+                    "mark reads junk, a shell still runs the lines. Scanned both ways.")
+        except UnicodeDecodeError:
+            pass
+    tmp = _sub_ctx(ctx)
+    _scan_text(tmp, unit, fp, other, ext, low_name, hidden, cut, main=False)
+    _merge(ctx, tmp, unit, fp, " (seen when the bytes are read as UTF-8)")
+
+
+def _sub_ctx(ctx: _Ctx) -> _Ctx:
+    """A collector for a second look at the same file. It shares the time limits of the first one."""
+    tmp = _Ctx()
+    tmp.run_end, tmp.file_end = ctx.run_end, ctx.file_end
+    return tmp
+
+
+def _merge(ctx: _Ctx, tmp: _Ctx, unit, fp, note: str, lines: bool = True) -> None:
+    """Add what a second look at a file found and the first look did not: a finding with a new id, level or title.
+    Anything the second look could not cover makes the scan incomplete."""
+    have = {(f["id"], f["severity"], f["title"]) for f in ctx.findings if f["file"] == safe(fp)}
+    for f in tmp.findings:
+        if f["id"] == "SK048":
+            ctx.partial(unit, fp, f["detail"] + note, f["line"] if lines else 0)
+        elif f["id"] != "SK099" and (f["id"], f["severity"], f["title"]) not in have:
+            ctx.add(f["id"], f["severity"], unit, fp, f["line"] if lines else 0, f["title"], f["detail"][:400 - len(note)] + note)
+    if tmp.incomplete and "SK048" not in {f["id"] for f in tmp.findings}:
+        ctx.partial(unit, fp, "a second look at this file was not complete" + note)
+
+
+def _scan_text(ctx: _Ctx, unit, fp, text: str, ext: str, low_name: str, hidden: bool, cut: bool, main: bool = True) -> None:
+    """The checks for one reading of a text file. main is False for the second reading of a file whose encoding is
+    in doubt: the checks of the file as a whole (hidden characters, frontmatter, JSON) are not repeated there."""
     shebang = text[:200].split("\n", 1)[0].lower() if text.startswith("#!") else ""
     kind = "py" if ext in PY_EXT or "python" in shebang else \
         "script" if ext in SCRIPT_EXT or shebang or low_name in SCRIPT_NAMES else \
         "doc" if ext in DOC_EXT | DATA_EXT or low_name in DOC_NAMES else "text"
-    scan_hidden(ctx, unit, fp, text, comments=kind in ("doc", "text"))
+    if main:
+        scan_hidden(ctx, unit, fp, text, comments=kind in ("doc", "text"))
     if hidden and kind in ("py", "script"):
         ctx.add("SK045", "MEDIUM", unit, fp, 0, "hidden file holds code", "a script in a dot file or dot folder")
     if kind == "py":
@@ -1497,12 +1742,16 @@ def scan_file(ctx: _Ctx, unit, fp: str, rel: str, size: int) -> None:
             _cap(unit, "proc", fp, 1)
         scan_script(ctx, unit, fp, text, "code", *_dialect(ext))
     else:
-        if kind == "doc" and low_name == "skill.md" and unit["manifest"] and \
+        if main and kind == "doc" and low_name == "skill.md" and unit["manifest"] and \
                 os.path.normcase(os.path.dirname(fp)) == os.path.normcase(unit["path"]):
             scan_frontmatter(ctx, unit, fp, text)
         scan_instructions(ctx, unit, fp, text)
-        if ext == ".json" and '"command"' in text and (low_name in COMMAND_FILES or '"hooks"' in text or '"mcpServers"' in text):
-            scan_commands_json(ctx, unit, fp, text)
+        if main and ext == ".json":
+            decoded = scan_json(ctx, unit, fp, text, low_name in COMMAND_FILES)
+            if decoded:
+                tmp = _sub_ctx(ctx)
+                scan_instructions(tmp, unit, fp, decoded)
+                _merge(ctx, tmp, unit, fp, " (in a JSON string, after its escapes are decoded)", lines=False)
         # Python that sits in a file with another name (tool.txt, x.pth, a file with no extension) still runs when
         # the skill tells the agent to start it, so text that parses as Python and has import lines is checked as Python.
         state = scan_python(ctx, unit, fp, text, quiet=True) if not cut and _PYLIKE.search(text) else "fail"
@@ -1627,6 +1876,9 @@ def scan_unit(ctx: _Ctx, unit: dict, hashes: bool) -> None:
         try:
             if hashes:
                 unit["hashes"][rel] = _sha(fp, size)
+                if size > HASH_MAX:
+                    ctx.partial(unit, fp, f"file is over {HASH_MAX // 1_000_000} MB, so the lock holds its size and not a hash; "
+                                          "a change that keeps the size is not seen")
             scan_file(ctx, unit, fp, rel, size)
         except Exception as e:                               # one bad file is a finding, never a crash
             ctx.partial(unit, fp, f"the scanner failed on this file ({type(e).__name__}), so it was not fully scanned")
@@ -1650,7 +1902,7 @@ def scan_unit(ctx: _Ctx, unit: dict, hashes: bool) -> None:
     if unit["hosts"]:
         hosts = sorted(unit["hosts"])
         ctx.add("SK050", "INFO", unit, unit["path"], 0, "destinations named in scripts",
-                f"{len(hosts)}: " + ", ".join(hosts[:12]) + (" ..." if len(hosts) > 12 else ""))
+                f"{len(hosts)}{'+' if unit.get('more_hosts') else ''}: " + ", ".join(hosts[:12]) + (" ..." if len(hosts) > 12 else ""))
 
 
 def _scan(path, ctx: _Ctx, hashes: bool = False) -> list[dict]:

@@ -1982,6 +1982,24 @@
       "check": "tests/test_skill_scan.py",
       "status": "fixed",
       "fix": ""
+    },
+    {
+      "id": "V73-SK4",
+      "severity": "high",
+      "where": "scripts/skill_scan.py (new in 7.3, found before release)",
+      "what": "Second review of the skill scan: a UTF-16 byte order mark in front of an ASCII script made the scan read junk and pass while a shell still ran the file; a hooks.json command written with JSON escapes or placed after the 5000th item was not seen; and medium: a phrase across the 4000 character cut, text that grows under Unicode normalisation (also 15 to 24 s CPU on 1 MB), a time limit checked too rarely, a silent cap on download tracking, and a negation rule that turned a real instruction into a low finding (\"never forget to ...\"). Fixed with tests: both readings are scanned, JSON is judged after parsing, every cap ends in INCOMPLETE, a downgraded hit is medium.",
+      "check": "tests/test_skill_scan.py",
+      "status": "fixed",
+      "fix": ""
+    },
+    {
+      "id": "V73-O3",
+      "severity": "medium",
+      "where": "scripts/skill_scan.py (preview)",
+      "what": "Open for the skill scan: the fixes of the second review round have not been reviewed, and both rounds found high problems, so more are likely. Known misses: reworded or translated instructions, obfuscated code, text behind binary bytes in a file of unknown type, the .git folder of a skill, shell eval and rm -rf, a faked negation still lowers a hit to medium. It ran on Windows with Python 3.14 locally; Linux and 3.10 to 3.13 are covered by CI only. Treat a clean result as no more than that.",
+      "check": "",
+      "status": "open",
+      "fix": ""
     }
   ]
 }

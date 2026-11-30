@@ -165,6 +165,7 @@ Added after the 6.2 review
 - RELEASE-NOTES-V6.2.md
 - RELEASE-NOTES-V7.0.md
 - RELEASE-NOTES-V7.2.md
+- RELEASE-NOTES-V7.3.md
 - SECURITY-CONTEXT.md
 - SECURITY.md
 - api-security/README.md
@@ -191,6 +192,7 @@ Added after the 6.2 review
 - docs/COMMON-FINDINGS.md
 - docs/SECRET-SHIELD-AND-MCP.md
 - docs/SECURITY-TEST-MATRIX.md
+- docs/SKILL-SCAN.md
 - docs/SOURCE-CODE-REVIEW.md
 - docs/SOURCES.md
 - docs/STANDARDS-COVERAGE.md
@@ -255,6 +257,7 @@ Added after the 6.2 review
 - scripts/secgate.py
 - scripts/secret_shield.py
 - scripts/securecode.py
+- scripts/skill_scan.py
 - scripts/stop_gate.py
 - scripts/updater.py
 - semgrep/java-spring.yml
@@ -348,16 +351,21 @@ Added after the 6.2 review
 - tests/test_guard_adapter_sessions.py
 - tests/test_guard_adaptive_mode.py
 - tests/test_guard_auto_mode.py
+- tests/test_guard_canary_explain.py
 - tests/test_guard_invariants.py
 - tests/test_guard_positive_model.py
 - tests/test_guard_replay_shapes.py
 - tests/test_guard_review72.py
 - tests/test_guard_review73.py
+- tests/test_guard_review73b.py
+- tests/test_guard_review73c.py
 - tests/test_guard_space_paths.py
 - tests/test_guard_switch.py
 - tests/test_guard_switch_mode.py
+- tests/test_guard_work_loss.py
 - tests/test_handover_pack.py
 - tests/test_heuristics.py
+- tests/test_injection_watch.py
 - tests/test_java_spring.py
 - tests/test_laravel_authz.py
 - tests/test_managed_install.py
@@ -373,6 +381,7 @@ Added after the 6.2 review
 - tests/test_review6_regressions.py
 - tests/test_safe_git.py
 - tests/test_secret_shield.py
+- tests/test_skill_scan.py
 - tests/test_token_cuts.py
 - tests/test_unattended_held.py
 - tests/test_update_mechanism.py
